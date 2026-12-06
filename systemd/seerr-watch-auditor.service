@@ -1,0 +1,7 @@
+[Unit]
+Description=Seerr 45-Day Unwatched Requested Media Auditor
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/seerr-watch-auditor --days 45 scan --notify-owner

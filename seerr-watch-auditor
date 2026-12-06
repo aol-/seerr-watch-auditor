@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""
+Seerr 45-Day Unwatched Requested Media Auditor (GPL-3.0-or-later)
+
+Logs every Seerr request, correlates it with Radarr/Sonarr disk usage and
+Tautulli watch history, flags requested items unwatched for >= N days (default 45)
+without auto-deleting, notifies the owner/user on request, and deletes only on
+explicit `delete <media_id> --confirm`.
+"""
+
+import argparse
+import configparser
+import csv
+import datetime as dt
+import json
+import os
+import re
+import smtplib
+import sqlite3
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from email.message import EmailMessage
+from pathlib import Path
+
+
+def _first_existing(candidates: list[str], fallback: str) -> str:
+    for cand in candidates:
+        p = os.path.expanduser(cand)
+        if os.path.exists(p):
+            return p
+    return os.path.expanduser(fallback)
+
+
+def default_paths() -> dict[str, str]:
+    return {
+        "seerr_config": _first_existing(
+            ["/container/Seerr/settings.json", "/opt/seerr/config/settings.json", "~/.config/seerr/settings.json"],
+            "/container/Seerr/settings.json",
+        ),
+        "tautulli_config": _first_existing(
+            ["/container/Tautulli/config.ini", "/opt/tautulli/config.ini", "~/.config/tautulli/config.ini"],
+            "/container/Tautulli/config.ini",
+        ),
+        "radarr_config": _first_existing(
+            ["/container/Radarr/config.xml", "/opt/radarr/config.xml", "~/.config/radarr/config.xml"],
+            "/container/Radarr/config.xml",
+        ),
+        "sonarr_config": _first_existing(
+            ["/container/Sonarr/config.xml", "/opt/sonarr/config.xml", "~/.config/sonarr/config.xml"],
+            "/container/Sonarr/config.xml",
+        ),
+        "data_dir": os.environ.get("SEERR_AUDITOR_DATA_DIR", "/container/request-auditor"),
+    }
+
+
+def _http_json(url: str, headers: dict[str, str] | None = None, method: str = "GET", body: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = dict(headers or {})
+    if data is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+        return resp.status, (json.loads(raw) if raw else {})
+
+
+def _read_xml_apikey(path: str) -> str:
+    if not path or not os.path.exists(path):
+        return ""
+    m = re.search(r"<ApiKey>([^<]+)</ApiKey>", Path(path).read_text(encoding="utf-8", errors="ignore"))
+    return m.group(1).strip() if m else ""
+
+
+def _read_tautulli_apikey(path: str) -> str:
+    if not path or not os.path.exists(path):
+        return ""
+    cp = configparser.ConfigParser()
+    cp.read(path, encoding="utf-8")
+    return cp.get("General", "api_key", fallback="").strip()
+
+
+def _parse_iso(ts_str: str | None) -> dt.datetime | None:
+    if not ts_str:
+        return None
+    s = str(ts_str).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        d = dt.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d
+    except Exception:
+        return None
+
+
+def _norm_title(title: str | None) -> str:
+    if not title:
+        return ""
+    return re.sub(r"[^a-z0-9]+", "", title.lower())
+
+
+def load_arr_catalogs(args) -> tuple[dict, dict, dict, dict]:
+    rad_by_id: dict[int, dict] = {}
+    rad_by_tmdb: dict[int, dict] = {}
+    son_by_id: dict[int, dict] = {}
+    son_by_tvdb: dict[int, dict] = {}
+
+    rkey = _read_xml_apikey(args.radarr_config)
+    if rkey:
+        try:
+            _, movies = _http_json(f"{args.radarr_url.rstrip('/')}/api/v3/movie", {"X-Api-Key": rkey})
+            for m in movies:
+                rad_by_id[int(m["id"])] = m
+                if m.get("tmdbId"):
+                    rad_by_tmdb[int(m["tmdbId"])] = m
+        except Exception as exc:
+            print(f"[warn] Radarr catalog fetch failed: {exc}", file=sys.stderr)
+
+    skey = _read_xml_apikey(args.sonarr_config)
+    if skey:
+        try:
+            _, series = _http_json(f"{args.sonarr_url.rstrip('/')}/api/v3/series", {"X-Api-Key": skey})
+            for s in series:
+                son_by_id[int(s["id"])] = s
+                if s.get("tvdbId"):
+                    son_by_tvdb[int(s["tvdbId"])] = s
+        except Exception as exc:
+            print(f"[warn] Sonarr catalog fetch failed: {exc}", file=sys.stderr)
+
+    return rad_by_id, rad_by_tmdb, son_by_id, son_by_tvdb
+
+
+def load_tautulli_history(args) -> tuple[dict[str, list[dict]], dict[tuple[str, str], list[dict]]]:
+    tkey = _read_tautulli_apikey(args.tautulli_config)
+    by_rkey: dict[str, list[dict]] = {}
+    by_title: dict[tuple[str, str], list[dict]] = {}
+    if not tkey:
+        print("[warn] Tautulli api_key not found; watch counts will be 0.", file=sys.stderr)
+        return by_rkey, by_title
+
+    url = f"{args.tautulli_url.rstrip('/')}/api/v2?apikey={urllib.parse.quote(tkey)}&cmd=get_history&length=10000"
+    try:
+        _, payload = _http_json(url)
+        rows = payload.get("response", {}).get("data", {}).get("data", [])
+    except Exception as exc:
+        print(f"[warn] Tautulli get_history failed: {exc}", file=sys.stderr)
+        return by_rkey, by_title
+
+    for row in rows:
+        rk = str(row.get("rating_key") or "").strip()
+        gp = str(row.get("grandparent_rating_key") or "").strip()
+        mtype = str(row.get("media_type") or "").lower()
+        ev = {
+            "ts": int(row.get("stopped") or row.get("date") or 0),
+            "user": str(row.get("user") or "").lower(),
+        }
+        if mtype == "movie" and rk:
+            by_rkey.setdefault(rk, []).append(ev)
+        elif mtype == "episode" and gp:
+            by_rkey.setdefault(gp, []).append(ev)
+        elif rk:
+            by_rkey.setdefault(rk, []).append(ev)
+
+        t_norm = _norm_title(row.get("grandparent_title") if mtype == "episode" else row.get("title"))
+        yr = str(row.get("year") or "")
+        if t_norm:
+            by_title.setdefault((t_norm, yr), []).append(ev)
+            by_title.setdefault((t_norm, ""), []).append(ev)
+    return by_rkey, by_title
+
+
+def load_prior_state(log_json: Path) -> dict[int, dict]:
+    if not log_json.exists():
+        return {}
+    try:
+        rows = json.loads(log_json.read_text(encoding="utf-8"))
+        return {int(r["request_id"]): r for r in rows if "request_id" in r}
+    except Exception:
+        return {}
+
+
+def send_discord_webhook(webhook_url: str, title: str, description: str, color: int = 0xE67E22) -> bool:
+    if not webhook_url:
+        return False
+    payload = {
+        "embeds": [
+            {
+                "title": title[:256],
+                "description": description[:4000],
+                "color": color,
+                "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }
+        ]
+    }
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        print(f"[warn] Discord webhook post failed: {exc}", file=sys.stderr)
+        return False
+
+
+def resolve_discord_webhook(args, seerr_settings: dict) -> str:
+    if args.discord_webhook:
+        return args.discord_webhook
+    env_wh = os.environ.get("SEERR_AUDITOR_DISCORD_WEBHOOK", "")
+    if env_wh:
+        return env_wh
+    discord = seerr_settings.get("notifications", {}).get("agents", {}).get("discord", {})
+    if discord.get("enabled"):
+        return str(discord.get("options", {}).get("webhookUrl") or "")
+    return ""
+
+
+def cmd_scan(args) -> int:
+    seerr_cfg_path = Path(args.seerr_config)
+    if not seerr_cfg_path.exists():
+        print(f"Seerr config not found: {seerr_cfg_path}", file=sys.stderr)
+        return 2
+    seerr_settings = json.loads(seerr_cfg_path.read_text(encoding="utf-8"))
+    db_path = args.seerr_db or str(seerr_cfg_path.parent / "db" / "db.sqlite3")
+    if not os.path.exists(db_path):
+        print(f"Seerr SQLite DB not found: {db_path}", file=sys.stderr)
+        return 2
+
+    data_dir = Path(args.data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_json = data_dir / "request_log.json"
+    log_csv = data_dir / "request_log.csv"
+    stale_json = data_dir / "stale_review_queue.json"
+    prior_by_req = load_prior_state(log_json)
+
+    rad_by_id, rad_by_tmdb, son_by_id, son_by_tvdb = load_arr_catalogs(args)
+    hist_by_rkey, hist_by_title = load_tautulli_history(args)
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("""
+        SELECT
+            mr.id AS request_id,
+            mr.type AS media_type,
+            mr.status AS request_status,
+            mr.isAutoRequest,
+            mr.createdAt AS requested_at,
+            u.id AS user_id,
+            COALESCE(u.plexUsername, u.username, u.email, 'unknown') AS requester,
+            COALESCE(u.email, '') AS requester_email,
+            m.id AS media_id,
+            m.tmdbId,
+            m.tvdbId,
+            m.status AS media_status,
+            m.ratingKey,
+            m.ratingKey4k,
+            m.externalServiceId,
+            m.mediaAddedAt,
+            m.updatedAt AS media_updated_at
+        FROM media_request mr
+        JOIN media m ON m.id = mr.mediaId
+        LEFT JOIN user u ON u.id = mr.requestedById
+        ORDER BY mr.id DESC
+    """).fetchall()
+    conn.close()
+
+    now = dt.datetime.now(dt.timezone.utc)
+    now_ts = int(now.timestamp())
+    cutoff_days = args.days
+
+    ledger: list[dict] = []
+    stale_by_media: dict[int, dict] = {}
+    newly_flagged: list[dict] = []
+
+    for r in rows:
+        req_id = int(r["request_id"])
+        m_id = int(r["media_id"])
+        mtype = str(r["media_type"])
+        mstatus = int(r["media_status"] or 0)
+        ext_id = int(r["externalServiceId"]) if r["externalServiceId"] is not None else None
+        tmdb_id = int(r["tmdbId"]) if r["tmdbId"] is not None else None
+        tvdb_id = int(r["tvdbId"]) if r["tvdbId"] is not None else None
+        rk = str(r["ratingKey"] or r["ratingKey4k"] or "").strip()
+
+        title = f"{mtype.upper()} #{tmdb_id or m_id}"
+        year = ""
+        size_bytes = 0
+        arr_id = ext_id
+
+        if mtype == "movie":
+            item = (rad_by_id.get(ext_id) if ext_id else None) or (rad_by_tmdb.get(tmdb_id) if tmdb_id else None)
+            if item:
+                title = item.get("title") or title
+                year = str(item.get("year") or "")
+                size_bytes = int(item.get("sizeOnDisk") or 0)
+                arr_id = int(item["id"])
+        else:
+            item = (son_by_id.get(ext_id) if ext_id else None) or (son_by_tvdb.get(tvdb_id) if tvdb_id else None)
+            if item:
+                title = item.get("title") or title
+                year = str(item.get("year") or "")
+                size_bytes = int((item.get("statistics") or {}).get("sizeOnDisk") or 0)
+                arr_id = int(item["id"])
+
+        plays = hist_by_rkey.get(rk, []) if rk else []
+        if not plays and title:
+            t_norm = _norm_title(title)
+            plays = hist_by_title.get((t_norm, year), []) or hist_by_title.get((t_norm, ""), [])
+
+        requester_l = str(r["requester"]).lower()
+        total_plays = len(plays)
+        requester_plays = sum(1 for p in plays if p["user"] == requester_l)
+        last_ev = max(plays, key=lambda p: p["ts"]) if plays else None
+        last_watched_at = (
+            dt.datetime.fromtimestamp(last_ev["ts"], tz=dt.timezone.utc).isoformat()
+            if last_ev and last_ev["ts"] > 0
+            else ""
+        )
+        last_watched_by = last_ev["user"] if last_ev else ""
+        days_since_watched = round((now_ts - last_ev["ts"]) / 86400.0, 1) if last_ev and last_ev["ts"] > 0 else None
+
+        avail_dt = _parse_iso(r["mediaAddedAt"]) or _parse_iso(r["media_updated_at"]) or _parse_iso(r["requested_at"])
+        days_avail = round((now - avail_dt).total_seconds() / 86400.0, 1) if avail_dt else 0.0
+
+        # Available/Partially Available (Seerr media status 4 or 5) & present on disk (or in Plex)
+        is_available = mstatus in (4, 5)
+        is_stale_unwatched = (
+            is_available
+            and days_avail >= cutoff_days
+            and (days_since_watched is None or days_since_watched >= cutoff_days)
+        )
+
+        prev = prior_by_req.get(req_id, {})
+        entry = {
+            "request_id": req_id,
+            "media_id": m_id,
+            "media_type": mtype,
+            "title": title,
+            "year": year,
+            "tmdb_id": tmdb_id,
+            "tvdb_id": tvdb_id,
+            "arr_id": arr_id,
+            "rating_key": rk,
+            "requester": r["requester"],
+            "requester_email": r["requester_email"],
+            "requested_at": str(r["requested_at"] or "")[:19],
+            "request_status": int(r["request_status"] or 0),
+            "media_status": mstatus,
+            "available_at": avail_dt.strftime("%Y-%m-%d %H:%M:%S") if avail_dt else "",
+            "days_available": days_avail,
+            "size_gb": round(size_bytes / (1024 ** 3), 2),
+            "total_plays": total_plays,
+            "requester_plays": requester_plays,
+            "last_watched_at": last_watched_at[:19],
+            "last_watched_by": last_watched_by,
+            "days_since_watched": days_since_watched,
+            "stale_45d_unwatched": is_stale_unwatched,
+            "user_notified_at": prev.get("user_notified_at", ""),
+            "deleted_at": prev.get("deleted_at", ""),
+        }
+        ledger.append(entry)
+
+        if is_stale_unwatched and not entry["deleted_at"] and (size_bytes > 0 or rk):
+            if m_id not in stale_by_media:
+                stale_by_media[m_id] = entry
+                if not prev.get("stale_45d_unwatched"):
+                    newly_flagged.append(entry)
+
+    stale_list = sorted(stale_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
+
+    log_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+    stale_json.write_text(json.dumps(stale_list, indent=2), encoding="utf-8")
+
+    csv_fields = [
+        "request_id", "media_id", "media_type", "title", "year", "requester", "requester_email",
+        "requested_at", "available_at", "days_available", "size_gb", "total_plays",
+        "requester_plays", "last_watched_at", "last_watched_by", "days_since_watched",
+        "stale_45d_unwatched", "user_notified_at", "deleted_at",
+    ]
+    with open(log_csv, "w", newline="", encoding="utf-8") as cf:
+        writer = csv.DictWriter(cf, fieldnames=csv_fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(ledger)
+
+    total_stale_gb = round(sum(x["size_gb"] for x in stale_list), 2)
+    print(
+        f"Audited {len(ledger)} requests -> {len(stale_list)} unique media items unwatched >= {cutoff_days}d "
+        f"({total_stale_gb:.2f} GB reclaimable). Newly flagged: {len(newly_flagged)}."
+    )
+
+    if args.notify_owner and (newly_flagged or args.force_alert) and stale_list:
+        webhook = resolve_discord_webhook(args, seerr_settings)
+        if webhook:
+            lines = [
+                f"**{len(stale_list)} requested items** have had **0 plays in >= {cutoff_days} days** (**{total_stale_gb:.2f} GB** total).",
+                "",
+                "**Top items for review (no auto-delete):**",
+            ]
+            for item in stale_list[:10]:
+                lines.append(
+                    f"- `media:{item['media_id']}` **{item['title']}** ({item['media_type']}) — "
+                    f"`{item['size_gb']:.2f} GB`, req by `{item['requester']}`, {item['days_available']:.0f}d avail, {item['total_plays']} plays"
+                )
+            lines.extend([
+                "",
+                "Review: `seerr-watch-auditor list`",
+                "Notify user: `seerr-watch-auditor notify <media_id>`",
+                "Delete files: `seerr-watch-auditor delete <media_id> --confirm`",
+            ])
+            ok = send_discord_webhook(
+                webhook,
+                f"Plex {cutoff_days}-Day Unwatched Audit ({len(stale_list)} items / {total_stale_gb:.1f} GB)",
+                "\n".join(lines),
+            )
+            print("Owner Discord notification sent:", ok)
+
+    return 0
+
+
+def cmd_list(args) -> int:
+    stale_path = Path(args.data_dir) / "stale_review_queue.json"
+    if not stale_path.exists():
+        print("No audit data yet. Run `seerr-watch-auditor scan` first.")
+        return 1
+    items = json.loads(stale_path.read_text(encoding="utf-8"))
+    if args.min_gb > 0:
+        items = [x for x in items if x.get("size_gb", 0) >= args.min_gb]
+    total_gb = sum(x.get("size_gb", 0) for x in items)
+    print(f"=== {len(items)} UNWATCHED >= {args.days}d ITEMS ({total_gb:.2f} GB total) ===")
+    print(f"{'MEDIA':>6} {'TYPE':5} {'SIZE_GB':>8} {'AVAIL_D':>7} {'PLAYS':>5} {'REQUESTER':18} {'NOTIFIED':10} TITLE")
+    for x in items:
+        notified = x.get("user_notified_at", "")[:10] or "-"
+        print(
+            f"{x['media_id']:6d} {x['media_type']:5s} {x['size_gb']:8.2f} {x['days_available']:7.0f} "
+            f"{x['total_plays']:5d} {str(x['requester'])[:18]:18s} {notified:10s} {x['title']}"
+        )
+    return 0
+
+
+def _find_media_entries(data_dir: Path, media_id: int) -> list[dict]:
+    log_json = data_dir / "request_log.json"
+    if not log_json.exists():
+        return []
+    rows = json.loads(log_json.read_text(encoding="utf-8"))
+    return [r for r in rows if int(r.get("media_id", -1)) == media_id]
+
+
+def cmd_notify(args) -> int:
+    data_dir = Path(args.data_dir)
+    log_json = data_dir / "request_log.json"
+    if not log_json.exists():
+        print("No request_log.json found. Run `scan` first.", file=sys.stderr)
+        return 1
+    rows = json.loads(log_json.read_text(encoding="utf-8"))
+    matches = [r for r in rows if int(r.get("media_id", -1)) == args.media_id]
+    if not matches:
+        print(f"media_id={args.media_id} not found in request_log.json", file=sys.stderr)
+        return 1
+
+    item = matches[0]
+    ts_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for r in matches:
+        r["user_notified_at"] = ts_now
+    log_json.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+
+    stale_path = data_dir / "stale_review_queue.json"
+    if stale_path.exists():
+        srows = json.loads(stale_path.read_text(encoding="utf-8"))
+        for sr in srows:
+            if int(sr.get("media_id", -1)) == args.media_id:
+                sr["user_notified_at"] = ts_now
+        stale_path.write_text(json.dumps(srows, indent=2), encoding="utf-8")
+
+    msg_text = (
+        f"Hi {item['requester']}, your Plex request '{item['title']}' ({item['size_gb']:.2f} GB) "
+        f"has not been watched in {item['days_available']:.0f}+ days and is queued for removal to free NAS space. "
+        f"Let me know if you still plan to watch it soon!"
+    )
+
+    seerr_settings = json.loads(Path(args.seerr_config).read_text(encoding="utf-8")) if os.path.exists(args.seerr_config) else {}
+    webhook = resolve_discord_webhook(args, seerr_settings)
+    if webhook:
+        send_discord_webhook(
+            webhook,
+            f"Removal Notice Logged: {item['title']}",
+            f"**User:** `{item['requester']}` ({item['requester_email'] or 'no email'})\n"
+            f"**Media ID:** `{args.media_id}` | **Size:** `{item['size_gb']:.2f} GB`\n\n"
+            f"**Message to send:**\n> {msg_text}\n\n"
+            f"When ready to delete: `seerr-watch-auditor delete {args.media_id} --confirm`",
+            color=0x3498DB,
+        )
+
+    if args.smtp_host and item.get("requester_email"):
+        em = EmailMessage()
+        em["Subject"] = f"Plex Cleanup Notice: {item['title']}"
+        em["From"] = args.smtp_from or "plex@localhost"
+        em["To"] = item["requester_email"]
+        em.set_content(msg_text)
+        with smtplib.SMTP(args.smtp_host, args.smtp_port, timeout=10) as smtp:
+            if args.smtp_tls:
+                smtp.starttls()
+            if args.smtp_user and args.smtp_pass:
+                smtp.login(args.smtp_user, args.smtp_pass)
+            smtp.send_message(em)
+        print(f"Sent SMTP email to {item['requester_email']}")
+
+    print(f"Marked user_notified_at={ts_now} for media_id={args.media_id} ({item['requester']} / {item['requester_email']})")
+    print("Message:", msg_text)
+    return 0
+
+
+def cmd_delete(args) -> int:
+    if not args.confirm:
+        print("Refusing to delete without explicit --confirm flag.", file=sys.stderr)
+        return 2
+    data_dir = Path(args.data_dir)
+    log_json = data_dir / "request_log.json"
+    if not log_json.exists():
+        print("No request_log.json found. Run `scan` first.", file=sys.stderr)
+        return 1
+    rows = json.loads(log_json.read_text(encoding="utf-8"))
+    matches = [r for r in rows if int(r.get("media_id", -1)) == args.media_id]
+    if not matches:
+        print(f"media_id={args.media_id} not found in request_log.json", file=sys.stderr)
+        return 1
+    item = matches[0]
+    arr_id = item.get("arr_id")
+    mtype = item.get("media_type")
+
+    if arr_id:
+        if mtype == "movie":
+            rkey = _read_xml_apikey(args.radarr_config)
+            _http_json(f"{args.radarr_url.rstrip('/')}/api/v3/movie/{arr_id}?deleteFiles=true", {"X-Api-Key": rkey}, method="DELETE")
+            print(f"Deleted Radarr movie id={arr_id} + files ({item['title']})")
+        else:
+            skey = _read_xml_apikey(args.sonarr_config)
+            _http_json(f"{args.sonarr_url.rstrip('/')}/api/v3/series/{arr_id}?deleteFiles=true", {"X-Api-Key": skey}, method="DELETE")
+            print(f"Deleted Sonarr series id={arr_id} + files ({item['title']})")
+
+    seerr_settings = json.loads(Path(args.seerr_config).read_text(encoding="utf-8"))
+    seerr_key = seerr_settings["main"]["apiKey"]
+    try:
+        _http_json(f"{args.seerr_url.rstrip('/')}/api/v1/media/{args.media_id}", {"X-Api-Key": seerr_key}, method="DELETE")
+        print(f"Cleared Seerr media_id={args.media_id}")
+    except urllib.error.HTTPError as exc:
+        print(f"[warn] Seerr media delete HTTP {exc.code}", file=sys.stderr)
+
+    ts_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for r in matches:
+        r["deleted_at"] = ts_now
+    log_json.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+
+    stale_path = data_dir / "stale_review_queue.json"
+    if stale_path.exists():
+        srows = [sr for sr in json.loads(stale_path.read_text(encoding="utf-8")) if int(sr.get("media_id", -1)) != args.media_id]
+        stale_path.write_text(json.dumps(srows, indent=2), encoding="utf-8")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    defs = default_paths()
+    p = argparse.ArgumentParser(description="Audit Seerr requests vs Tautulli watch history & Radarr/Sonarr disk usage.")
+    p.add_argument("--seerr-config", default=os.environ.get("SEERR_CONFIG", defs["seerr_config"]))
+    p.add_argument("--seerr-db", default=os.environ.get("SEERR_DB", ""))
+    p.add_argument("--tautulli-config", default=os.environ.get("TAUTULLI_CONFIG", defs["tautulli_config"]))
+    p.add_argument("--radarr-config", default=os.environ.get("RADARR_CONFIG", defs["radarr_config"]))
+    p.add_argument("--sonarr-config", default=os.environ.get("SONARR_CONFIG", defs["sonarr_config"]))
+    p.add_argument("--seerr-url", default=os.environ.get("SEERR_URL", "http://127.0.0.1:5055"))
+    p.add_argument("--tautulli-url", default=os.environ.get("TAUTULLI_URL", "http://127.0.0.1:8181"))
+    p.add_argument("--radarr-url", default=os.environ.get("RADARR_URL", "http://127.0.0.1:7878"))
+    p.add_argument("--sonarr-url", default=os.environ.get("SONARR_URL", "http://127.0.0.1:8989"))
+    p.add_argument("--data-dir", default=defs["data_dir"])
+    p.add_argument("--days", type=int, default=45, help="Unwatched threshold in days (default: 45)")
+    p.add_argument("--discord-webhook", default="", help="Override Discord webhook URL")
+
+    sub = p.add_subparsers(dest="command", required=True)
+    sc = sub.add_parser("scan", help="Scan Seerr + Tautulli + Arr and update audit logs")
+    sc.add_argument("--notify-owner", action="store_true", help="Send Discord summary if newly flagged items exist")
+    sc.add_argument("--force-alert", action="store_true", help="Send Discord summary even if no new stale items")
+
+    ls = sub.add_parser("list", help="List stale unwatched requested items")
+    ls.add_argument("--min-gb", type=float, default=0.0, help="Filter items >= N GB")
+
+    nf = sub.add_parser("notify", help="Log user notification (and optional SMTP email / Discord note) for a media_id")
+    nf.add_argument("media_id", type=int)
+    nf.add_argument("--smtp-host", default=os.environ.get("SMTP_HOST", ""))
+    nf.add_argument("--smtp-port", type=int, default=int(os.environ.get("SMTP_PORT", "587")))
+    nf.add_argument("--smtp-tls", action="store_true")
+    nf.add_argument("--smtp-from", default=os.environ.get("SMTP_FROM", ""))
+    nf.add_argument("--smtp-user", default=os.environ.get("SMTP_USER", ""))
+    nf.add_argument("--smtp-pass", default=os.environ.get("SMTP_PASS", ""))
+
+    dl = sub.add_parser("delete", help="Delete files via Radarr/Sonarr and clear Seerr media (requires --confirm)")
+    dl.add_argument("media_id", type=int)
+    dl.add_argument("--confirm", action="store_true", required=True)
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.command == "scan":
+        return cmd_scan(args)
+    if args.command == "list":
+        return cmd_list(args)
+    if args.command == "notify":
+        return cmd_notify(args)
+    if args.command == "delete":
+        return cmd_delete(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

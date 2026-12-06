@@ -1,0 +1,13 @@
+{
+  "seerr_config": "/srv/media/seerr/settings.json",
+  "tautulli_config": "/srv/media/tautulli/config.ini",
+  "radarr_config": "/srv/media/radarr/config.xml",
+  "sonarr_config": "/srv/media/sonarr/config.xml",
+  "data_dir": "/srv/media/request-auditor",
+  "seerr_url": "http://127.0.0.1:5055",
+  "tautulli_url": "http://127.0.0.1:8181",
+  "radarr_url": "http://127.0.0.1:7878",
+  "sonarr_url": "http://127.0.0.1:8989",
+  "days": 45,
+  "discord_webhook": ""
+}
