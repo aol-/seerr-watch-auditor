@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Seerr 45-Day Unwatched Requested Media Auditor (GPL-3.0-or-later)
+Seerr Unwatched Requested Media Auditor (GPL-3.0-or-later)
 
 Logs every Seerr request, correlates it with Radarr/Sonarr disk usage and
-Tautulli watch history, sends optional Day-30 email warnings to requesters,
-posts Day-45 Keep/Purge review cards to Discord (via seerr-discord-approver)
-without auto-deleting, and deletes only on explicit `delete <media_id> --confirm`.
+Tautulli watch history, sends optional Day-90 email warnings to requesters
+(giving 30 days' notice before Day-120 removal review), posts Day-120 Keep/Purge
+review cards to Discord (via seerr-discord-approver) without auto-deleting,
+and deletes only on explicit `delete <media_id> --confirm`.
 """
 
 import argparse
@@ -123,6 +124,10 @@ def _save_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
+def _parse_skip_users(raw: str) -> set[str]:
+    return {p.strip().lower() for p in (raw or "").split(",") if p.strip()}
+
+
 def load_arr_catalogs(args) -> tuple[dict, dict, dict, dict]:
     rad_by_id: dict[int, dict] = {}
     rad_by_tmdb: dict[int, dict] = {}
@@ -214,7 +219,7 @@ def send_discord_webhook(webhook_url: str, title: str, description: str, color: 
     req = urllib.request.Request(
         webhook_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.1"},
+        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.2"},
         method="POST",
     )
     try:
@@ -306,11 +311,13 @@ def cmd_scan(args) -> int:
     log_json = data_dir / "request_log.json"
     log_csv = data_dir / "request_log.csv"
     stale_json = data_dir / "stale_review_queue.json"
-    day30_json = data_dir / "day30_warn_queue.json"
+    warn_json = data_dir / "warn_queue.json"
+    meta_json = data_dir / "audit_meta.json"
     state_json = data_dir / "state.json"
 
     prior_by_req = load_prior_state(log_json)
     state: dict[str, dict] = _load_json(state_json, {})
+    skip_users = _parse_skip_users(args.skip_email_users)
 
     rad_by_id, rad_by_tmdb, son_by_id, son_by_tvdb = load_arr_catalogs(args)
     hist_by_rkey, hist_by_title = load_tautulli_history(args)
@@ -347,10 +354,11 @@ def cmd_scan(args) -> int:
     now_ts = int(now.timestamp())
     cutoff_days = args.days
     warn_days = args.warn_days
+    grace_days = max(1, cutoff_days - warn_days)
 
     ledger: list[dict] = []
     stale_by_media: dict[int, dict] = {}
-    day30_by_media: dict[int, dict] = {}
+    warn_by_media: dict[int, dict] = {}
     newly_flagged: list[dict] = []
 
     for r in rows:
@@ -389,8 +397,11 @@ def cmd_scan(args) -> int:
             plays = hist_by_title.get((t_norm, year), []) or hist_by_title.get((t_norm, ""), [])
 
         requester_l = str(r["requester"]).lower()
+        req_email_l = str(r["requester_email"]).lower()
         total_plays = len(plays)
-        requester_plays = sum(1 for p in plays if p["user"] == requester_l)
+        req_ev_list = [p for p in plays if p["user"] == requester_l]
+        requester_plays = len(req_ev_list)
+
         last_ev = max(plays, key=lambda p: p["ts"]) if plays else None
         last_watched_at = (
             dt.datetime.fromtimestamp(last_ev["ts"], tz=dt.timezone.utc).isoformat()
@@ -400,6 +411,18 @@ def cmd_scan(args) -> int:
         last_watched_by = last_ev["user"] if last_ev else ""
         days_since_watched = round((now_ts - last_ev["ts"]) / 86400.0, 1) if last_ev and last_ev["ts"] > 0 else None
 
+        req_last_ev = max(req_ev_list, key=lambda p: p["ts"]) if req_ev_list else None
+        requester_last_watched_at = (
+            dt.datetime.fromtimestamp(req_last_ev["ts"], tz=dt.timezone.utc).isoformat()
+            if req_last_ev and req_last_ev["ts"] > 0
+            else ""
+        )
+        requester_days_since_watched = (
+            round((now_ts - req_last_ev["ts"]) / 86400.0, 1)
+            if req_last_ev and req_last_ev["ts"] > 0
+            else None
+        )
+
         avail_dt = _parse_iso(r["mediaAddedAt"]) or _parse_iso(r["media_updated_at"]) or _parse_iso(r["requested_at"])
         days_avail = round((now - avail_dt).total_seconds() / 86400.0, 1) if avail_dt else 0.0
 
@@ -407,18 +430,21 @@ def cmd_scan(args) -> int:
         st_entry = state.get(str(m_id), {})
         kept_at = st_entry.get("kept_at") or prev.get("kept_at", "")
         deleted_at = st_entry.get("deleted_at") or prev.get("deleted_at", "")
-        warned_30d_at = st_entry.get("warned_30d_at") or prev.get("warned_30d_at", "")
+        warned_at = st_entry.get("warned_at") or st_entry.get("warned_30d_at") or prev.get("warned_at") or prev.get("warned_30d_at", "")
         user_notified_at = st_entry.get("user_notified_at") or prev.get("user_notified_at", "")
-        day45_posted_at = st_entry.get("day45_posted_at") or prev.get("day45_posted_at", "")
+        day_posted_at = st_entry.get("day45_posted_at") or prev.get("day45_posted_at", "")
 
         is_available = mstatus in (4, 5)
         unwatched_for_warn = (
             is_available
             and days_avail >= warn_days
+            and (requester_days_since_watched is None or requester_days_since_watched >= warn_days)
             and (days_since_watched is None or days_since_watched >= warn_days)
             and not kept_at
             and not deleted_at
             and (size_bytes > 0 or bool(rk))
+            and requester_l not in skip_users
+            and req_email_l not in skip_users
         )
         is_stale_unwatched = (
             is_available
@@ -449,36 +475,39 @@ def cmd_scan(args) -> int:
             "last_watched_at": last_watched_at[:19],
             "last_watched_by": last_watched_by,
             "days_since_watched": days_since_watched,
-            "stale_45d_unwatched": is_stale_unwatched,
-            "warned_30d_at": warned_30d_at,
+            "requester_last_watched_at": requester_last_watched_at[:19],
+            "requester_days_since_watched": requester_days_since_watched,
+            "warn_days": warn_days,
+            "purge_days": cutoff_days,
+            "stale_unwatched": is_stale_unwatched,
+            "warned_at": warned_at,
             "user_notified_at": user_notified_at,
-            "day45_posted_at": day45_posted_at,
+            "day45_posted_at": day_posted_at,
             "kept_at": kept_at,
             "deleted_at": deleted_at,
         }
         ledger.append(entry)
 
-        if unwatched_for_warn and not warned_30d_at:
+        if unwatched_for_warn and not warned_at:
             if args.warn_overdue or days_avail < cutoff_days:
-                day30_by_media.setdefault(m_id, entry)
+                warn_by_media.setdefault(m_id, entry)
 
         if is_stale_unwatched and not deleted_at and not kept_at and (size_bytes > 0 or rk):
             if m_id not in stale_by_media:
                 stale_by_media[m_id] = entry
-                if not prev.get("stale_45d_unwatched"):
+                if not prev.get("stale_unwatched") and not prev.get("stale_45d_unwatched"):
                     newly_flagged.append(entry)
 
-    day30_list = sorted(day30_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
+    warn_list = sorted(warn_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
     stale_list = sorted(stale_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
 
-    # Optional Day-30 user email warnings (groups multiple items per user into 1 email)
-    if args.send_day30_emails and day30_list:
+    if args.send_warn_emails and warn_list:
         smtp_cfg = resolve_smtp_config(args, seerr_settings)
         if not smtp_cfg:
-            print(f"[info] Day-30 email skipped (no SMTP configured; {len(day30_list)} items queued in day30_warn_queue.json)")
+            print(f"[info] Day-{warn_days} email skipped (no SMTP configured; {len(warn_list)} items queued in warn_queue.json)")
         else:
             by_email: dict[str, list[dict]] = {}
-            for item in day30_list:
+            for item in warn_list:
                 em = str(item.get("requester_email") or "").strip()
                 if em:
                     by_email.setdefault(em, []).append(item)
@@ -489,7 +518,7 @@ def cmd_scan(args) -> int:
                 lines = [
                     f"Hi {req_name},",
                     "",
-                    f"The following media you requested on Plex has remained unwatched/untouched for {warn_days}+ days:",
+                    f"The following media you requested on Plex has not been watched by you in {warn_days}+ days:",
                     "",
                 ]
                 for it in items_for_user:
@@ -497,39 +526,52 @@ def cmd_scan(args) -> int:
                     lines.append(f"- {it['title']}{yr} [{it['size_gb']:.2f} GB, {it['days_available']:.0f} days available]")
                 lines.extend([
                     "",
-                    "It will be scheduled for removal in two weeks if you are still not interested.",
+                    f"It will be offered for removal in {grace_days} days (at {cutoff_days} days unwatched) if you are still not interested.",
                     "If you still plan to watch it soon, just start watching it on Plex or let the server owner know!",
                 ])
                 try:
                     send_smtp_email(
                         smtp_cfg,
                         email_addr,
-                        f"Plex Notice: Unwatched Request(s) Scheduled for Cleanup in 2 Weeks",
+                        f"Plex Notice: Unwatched Request(s) Scheduled for Cleanup in {grace_days} Days",
                         "\n".join(lines),
                     )
                     sent_emails += 1
                     for it in items_for_user:
                         mid = int(it["media_id"])
                         st_e = state.setdefault(str(mid), {})
-                        st_e["warned_30d_at"] = ts_now
+                        st_e["warned_at"] = ts_now
                         for lr in ledger:
                             if int(lr["media_id"]) == mid:
-                                lr["warned_30d_at"] = ts_now
+                                lr["warned_at"] = ts_now
                 except Exception as exc:
-                    print(f"[warn] Day-30 email to {email_addr} failed: {exc}", file=sys.stderr)
-            day30_list = [x for x in day30_list if not state.get(str(x["media_id"]), {}).get("warned_30d_at")]
-            print(f"Day-30 warning emails sent: {sent_emails}")
+                    print(f"[warn] Day-{warn_days} email to {email_addr} failed: {exc}", file=sys.stderr)
+            warn_list = [
+                x for x in warn_list
+                if not state.get(str(x["media_id"]), {}).get("warned_at")
+                and not state.get(str(x["media_id"]), {}).get("warned_30d_at")
+            ]
+            print(f"Day-{warn_days} warning emails sent: {sent_emails}")
 
-    _save_json(day30_json, day30_list)
+    _save_json(warn_json, warn_list)
     _save_json(stale_json, stale_list)
+    _save_json(
+        meta_json,
+        {
+            "warn_days": warn_days,
+            "purge_days": cutoff_days,
+            "grace_days": grace_days,
+            "skip_email_users": sorted(skip_users),
+            "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
 
     total_stale_gb = round(sum(x["size_gb"] for x in stale_list), 2)
     print(
         f"Audited {len(ledger)} requests -> {len(stale_list)} unique media items unwatched >= {cutoff_days}d "
-        f"({total_stale_gb:.2f} GB reclaimable). Newly flagged: {len(newly_flagged)}. Day-30 queue: {len(day30_list)}."
+        f"({total_stale_gb:.2f} GB reclaimable). Newly flagged: {len(newly_flagged)}. Day-{warn_days} queue: {len(warn_list)}."
     )
 
-    # Day-45 interactive Keep/Purge cards via seerr-discord-approver
     bot_url = (args.bot_url or os.environ.get("SEERR_BOT_URL", "")).strip().rstrip("/")
     bot_secret = (args.bot_secret or os.environ.get("WEBHOOK_SECRET", "")).strip()
     if bot_url and stale_list and args.max_daily_cards > 0:
@@ -551,8 +593,8 @@ def cmd_scan(args) -> int:
                             lr["day45_posted_at"] = ts_now
                     posted_cnt += 1
             except Exception as exc:
-                print(f"[warn] Failed posting Day-45 card for media:{item['media_id']}: {exc}", file=sys.stderr)
-        print(f"Day-45 interactive Keep/Purge cards posted to Discord: {posted_cnt}")
+                print(f"[warn] Failed posting Day-{cutoff_days} card for media:{item['media_id']}: {exc}", file=sys.stderr)
+        print(f"Day-{cutoff_days} interactive Keep/Purge cards posted to Discord: {posted_cnt}")
     elif args.notify_owner and (newly_flagged or args.force_alert) and stale_list:
         webhook = resolve_discord_webhook(args, seerr_settings)
         if webhook:
@@ -586,7 +628,8 @@ def cmd_scan(args) -> int:
         "request_id", "media_id", "media_type", "title", "year", "requester", "requester_email",
         "requested_at", "available_at", "days_available", "size_gb", "total_plays",
         "requester_plays", "last_watched_at", "last_watched_by", "days_since_watched",
-        "stale_45d_unwatched", "warned_30d_at", "user_notified_at", "day45_posted_at", "kept_at", "deleted_at",
+        "requester_days_since_watched", "stale_unwatched", "warned_at", "user_notified_at",
+        "day45_posted_at", "kept_at", "deleted_at",
     ]
     with open(log_csv, "w", newline="", encoding="utf-8") as cf:
         writer = csv.DictWriter(cf, fieldnames=csv_fields, extrasaction="ignore")
@@ -608,7 +651,7 @@ def cmd_list(args) -> int:
     print(f"=== {len(items)} UNWATCHED >= {args.days}d ITEMS ({total_gb:.2f} GB total) ===")
     print(f"{'MEDIA':>6} {'TYPE':5} {'SIZE_GB':>8} {'AVAIL_D':>7} {'PLAYS':>5} {'REQUESTER':18} {'NOTIFIED':10} TITLE")
     for x in items:
-        notified = (x.get("warned_30d_at") or x.get("user_notified_at") or "")[:10] or "-"
+        notified = (x.get("warned_at") or x.get("warned_30d_at") or x.get("user_notified_at") or "")[:10] or "-"
         print(
             f"{x['media_id']:6d} {x['media_type']:5s} {x['size_gb']:8.2f} {x['days_available']:7.0f} "
             f"{x['total_plays']:5d} {str(x['requester'])[:18]:18s} {notified:10s} {x['title']}"
@@ -672,9 +715,10 @@ def cmd_notify(args) -> int:
                 sr["user_notified_at"] = ts_now
         _save_json(stale_path, srows)
 
+    grace_days = max(1, args.days - args.warn_days)
     msg_text = (
         f"Hi {item['requester']}, your Plex request '{item['title']}' ({item['size_gb']:.2f} GB) "
-        f"has remained unwatched/untouched for {item['days_available']:.0f}+ days and will be removed in two weeks "
+        f"has not been watched by you in {args.warn_days}+ days and will be offered for removal in {grace_days} days "
         f"if you are still not interested. Let me know if you plan to watch it soon!"
     )
 
@@ -768,19 +812,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--radarr-url", default=os.environ.get("RADARR_URL", "http://127.0.0.1:7878"))
     p.add_argument("--sonarr-url", default=os.environ.get("SONARR_URL", "http://127.0.0.1:8989"))
     p.add_argument("--data-dir", default=defs["data_dir"])
-    p.add_argument("--days", type=int, default=45, help="Unwatched purge-review threshold in days (default: 45)")
-    p.add_argument("--warn-days", type=int, default=30, help="Unwatched email-warning threshold in days (default: 30)")
+    p.add_argument("--days", type=int, default=120, help="Unwatched purge-review threshold in days (default: 120)")
+    p.add_argument("--warn-days", type=int, default=90, help="Unwatched email-warning threshold in days (default: 90)")
+    p.add_argument("--skip-email-users", default=os.environ.get("SKIP_EMAIL_USERS", ""), help="Comma-separated usernames/emails to skip from automated warning emails")
     p.add_argument("--discord-webhook", default="", help="Override Discord webhook URL")
 
     sub = p.add_subparsers(dest="command", required=True)
     sc = sub.add_parser("scan", help="Scan Seerr + Tautulli + Arr and update audit logs")
     sc.add_argument("--notify-owner", action="store_true", help="Send Discord summary if newly flagged items exist")
     sc.add_argument("--force-alert", action="store_true", help="Send Discord summary even if no new stale items")
-    sc.add_argument("--send-day30-emails", action="store_true", help="Email requesters at Day 30-44 with 2-week notice (requires SMTP)")
-    sc.add_argument("--warn-overdue", action="store_true", help="Also include >=45d legacy items in Day-30 email queue")
+    sc.add_argument("--send-warn-emails", "--send-day30-emails", dest="send_warn_emails", action="store_true", help="Email requesters at warn-days with notice before purge review (requires SMTP)")
+    sc.add_argument("--warn-overdue", action="store_true", help="Also include >=purge-days legacy items in email warning queue")
     sc.add_argument("--bot-url", default="", help="seerr-discord-approver base URL (e.g. http://127.0.0.1:8088)")
     sc.add_argument("--bot-secret", default="", help="Bearer secret for seerr-discord-approver")
-    sc.add_argument("--max-daily-cards", type=int, default=5, help="Max Day-45 Keep/Purge cards to post per scan")
+    sc.add_argument("--max-daily-cards", type=int, default=5, help="Max Keep/Purge cards to post per scan")
 
     ls = sub.add_parser("list", help="List stale unwatched requested items")
     ls.add_argument("--min-gb", type=float, default=0.0, help="Filter items >= N GB")

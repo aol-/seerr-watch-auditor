@@ -1,9 +1,9 @@
 [Unit]
-Description=Seerr 45-Day Unwatched Requested Media Auditor
+Description=Seerr 120-Day Unwatched Requested Media Auditor
 After=network-online.target docker.service
 
 [Service]
 Type=oneshot
 EnvironmentFile=-/srv/media/request-auditor/smtp.env
 EnvironmentFile=-/srv/media/seerr-discord-approver/.env
-ExecStart=%h/.local/bin/seerr-watch-auditor --seerr-url http://127.0.0.1:5055 --radarr-url http://127.0.0.1:7878 --sonarr-url http://127.0.0.1:8989 --days 45 --warn-days 30 scan --send-day30-emails --bot-url http://127.0.0.1:8088 --max-daily-cards 5
+ExecStart=%h/.local/bin/seerr-watch-auditor --seerr-url http://127.0.0.1:5055 --radarr-url http://127.0.0.1:7878 --sonarr-url http://127.0.0.1:8989 --days 120 --warn-days 90 --skip-email-users admin scan --send-warn-emails --bot-url http://127.0.0.1:8088 --max-daily-cards 5
