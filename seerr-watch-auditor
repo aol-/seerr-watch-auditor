@@ -3,9 +3,9 @@
 Seerr 45-Day Unwatched Requested Media Auditor (GPL-3.0-or-later)
 
 Logs every Seerr request, correlates it with Radarr/Sonarr disk usage and
-Tautulli watch history, flags requested items unwatched for >= N days (default 45)
-without auto-deleting, notifies the owner/user on request, and deletes only on
-explicit `delete <media_id> --confirm`.
+Tautulli watch history, sends optional Day-30 email warnings to requesters,
+posts Day-45 Keep/Purge review cards to Discord (via seerr-discord-approver)
+without auto-deleting, and deletes only on explicit `delete <media_id> --confirm`.
 """
 
 import argparse
@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import os
 import re
+import signal
 import smtplib
 import sqlite3
 import sys
@@ -23,6 +24,8 @@ import urllib.parse
 import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
+
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 
 def _first_existing(candidates: list[str], fallback: str) -> str:
@@ -104,6 +107,22 @@ def _norm_title(title: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "", title.lower())
 
 
+def _load_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
 def load_arr_catalogs(args) -> tuple[dict, dict, dict, dict]:
     rad_by_id: dict[int, dict] = {}
     rad_by_tmdb: dict[int, dict] = {}
@@ -175,13 +194,8 @@ def load_tautulli_history(args) -> tuple[dict[str, list[dict]], dict[tuple[str, 
 
 
 def load_prior_state(log_json: Path) -> dict[int, dict]:
-    if not log_json.exists():
-        return {}
-    try:
-        rows = json.loads(log_json.read_text(encoding="utf-8"))
-        return {int(r["request_id"]): r for r in rows if "request_id" in r}
-    except Exception:
-        return {}
+    rows = _load_json(log_json, [])
+    return {int(r["request_id"]): r for r in rows if isinstance(r, dict) and "request_id" in r}
 
 
 def send_discord_webhook(webhook_url: str, title: str, description: str, color: int = 0xE67E22) -> bool:
@@ -200,7 +214,7 @@ def send_discord_webhook(webhook_url: str, title: str, description: str, color: 
     req = urllib.request.Request(
         webhook_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.1"},
         method="POST",
     )
     try:
@@ -223,6 +237,59 @@ def resolve_discord_webhook(args, seerr_settings: dict) -> str:
     return ""
 
 
+def resolve_smtp_config(args, seerr_settings: dict) -> dict | None:
+    host = (getattr(args, "smtp_host", "") or os.environ.get("SMTP_HOST", "")).strip()
+    if host:
+        return {
+            "host": host,
+            "port": int(getattr(args, "smtp_port", 0) or os.environ.get("SMTP_PORT", "587") or 587),
+            "tls": bool(getattr(args, "smtp_tls", False) or os.environ.get("SMTP_TLS", "").lower() in ("1", "true", "yes")),
+            "ssl": bool(getattr(args, "smtp_ssl", False) or os.environ.get("SMTP_SSL", "").lower() in ("1", "true", "yes")),
+            "user": (getattr(args, "smtp_user", "") or os.environ.get("SMTP_USER", "")).strip(),
+            "pass": (getattr(args, "smtp_pass", "") or os.environ.get("SMTP_PASS", "")).strip(),
+            "from": (getattr(args, "smtp_from", "") or os.environ.get("SMTP_FROM", "") or "plex@localhost").strip(),
+            "sender_name": os.environ.get("SMTP_SENDER_NAME", "Plex Media Server").strip(),
+        }
+
+    em = seerr_settings.get("notifications", {}).get("agents", {}).get("email", {})
+    opts = em.get("options", {}) if isinstance(em, dict) else {}
+    if em.get("enabled") and str(opts.get("smtpHost") or "").strip():
+        return {
+            "host": str(opts.get("smtpHost")).strip(),
+            "port": int(opts.get("smtpPort") or 587),
+            "tls": not bool(opts.get("secure")),
+            "ssl": bool(opts.get("secure")),
+            "user": str(opts.get("authUser") or "").strip(),
+            "pass": str(opts.get("authPass") or "").strip(),
+            "from": str(opts.get("emailFrom") or "plex@localhost").strip(),
+            "sender_name": str(opts.get("senderName") or "Seerr").strip(),
+        }
+    return None
+
+
+def send_smtp_email(smtp_cfg: dict, to_addr: str, subject: str, body: str) -> None:
+    em = EmailMessage()
+    em["Subject"] = subject
+    sender_name = smtp_cfg.get("sender_name") or ""
+    from_addr = smtp_cfg["from"]
+    em["From"] = f"{sender_name} <{from_addr}>" if sender_name and "<" not in from_addr else from_addr
+    em["To"] = to_addr
+    em.set_content(body)
+
+    if smtp_cfg.get("ssl"):
+        with smtplib.SMTP_SSL(smtp_cfg["host"], smtp_cfg["port"], timeout=15) as smtp:
+            if smtp_cfg.get("user") and smtp_cfg.get("pass"):
+                smtp.login(smtp_cfg["user"], smtp_cfg["pass"])
+            smtp.send_message(em)
+    else:
+        with smtplib.SMTP(smtp_cfg["host"], smtp_cfg["port"], timeout=15) as smtp:
+            if smtp_cfg.get("tls"):
+                smtp.starttls()
+            if smtp_cfg.get("user") and smtp_cfg.get("pass"):
+                smtp.login(smtp_cfg["user"], smtp_cfg["pass"])
+            smtp.send_message(em)
+
+
 def cmd_scan(args) -> int:
     seerr_cfg_path = Path(args.seerr_config)
     if not seerr_cfg_path.exists():
@@ -239,7 +306,11 @@ def cmd_scan(args) -> int:
     log_json = data_dir / "request_log.json"
     log_csv = data_dir / "request_log.csv"
     stale_json = data_dir / "stale_review_queue.json"
+    day30_json = data_dir / "day30_warn_queue.json"
+    state_json = data_dir / "state.json"
+
     prior_by_req = load_prior_state(log_json)
+    state: dict[str, dict] = _load_json(state_json, {})
 
     rad_by_id, rad_by_tmdb, son_by_id, son_by_tvdb = load_arr_catalogs(args)
     hist_by_rkey, hist_by_title = load_tautulli_history(args)
@@ -275,9 +346,11 @@ def cmd_scan(args) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     now_ts = int(now.timestamp())
     cutoff_days = args.days
+    warn_days = args.warn_days
 
     ledger: list[dict] = []
     stale_by_media: dict[int, dict] = {}
+    day30_by_media: dict[int, dict] = {}
     newly_flagged: list[dict] = []
 
     for r in rows:
@@ -330,15 +403,29 @@ def cmd_scan(args) -> int:
         avail_dt = _parse_iso(r["mediaAddedAt"]) or _parse_iso(r["media_updated_at"]) or _parse_iso(r["requested_at"])
         days_avail = round((now - avail_dt).total_seconds() / 86400.0, 1) if avail_dt else 0.0
 
-        # Available/Partially Available (Seerr media status 4 or 5) & present on disk (or in Plex)
+        prev = prior_by_req.get(req_id, {})
+        st_entry = state.get(str(m_id), {})
+        kept_at = st_entry.get("kept_at") or prev.get("kept_at", "")
+        deleted_at = st_entry.get("deleted_at") or prev.get("deleted_at", "")
+        warned_30d_at = st_entry.get("warned_30d_at") or prev.get("warned_30d_at", "")
+        user_notified_at = st_entry.get("user_notified_at") or prev.get("user_notified_at", "")
+        day45_posted_at = st_entry.get("day45_posted_at") or prev.get("day45_posted_at", "")
+
         is_available = mstatus in (4, 5)
+        unwatched_for_warn = (
+            is_available
+            and days_avail >= warn_days
+            and (days_since_watched is None or days_since_watched >= warn_days)
+            and not kept_at
+            and not deleted_at
+            and (size_bytes > 0 or bool(rk))
+        )
         is_stale_unwatched = (
             is_available
             and days_avail >= cutoff_days
             and (days_since_watched is None or days_since_watched >= cutoff_days)
         )
 
-        prev = prior_by_req.get(req_id, {})
         entry = {
             "request_id": req_id,
             "media_id": m_id,
@@ -363,40 +450,110 @@ def cmd_scan(args) -> int:
             "last_watched_by": last_watched_by,
             "days_since_watched": days_since_watched,
             "stale_45d_unwatched": is_stale_unwatched,
-            "user_notified_at": prev.get("user_notified_at", ""),
-            "deleted_at": prev.get("deleted_at", ""),
+            "warned_30d_at": warned_30d_at,
+            "user_notified_at": user_notified_at,
+            "day45_posted_at": day45_posted_at,
+            "kept_at": kept_at,
+            "deleted_at": deleted_at,
         }
         ledger.append(entry)
 
-        if is_stale_unwatched and not entry["deleted_at"] and (size_bytes > 0 or rk):
+        if unwatched_for_warn and not warned_30d_at:
+            if args.warn_overdue or days_avail < cutoff_days:
+                day30_by_media.setdefault(m_id, entry)
+
+        if is_stale_unwatched and not deleted_at and not kept_at and (size_bytes > 0 or rk):
             if m_id not in stale_by_media:
                 stale_by_media[m_id] = entry
                 if not prev.get("stale_45d_unwatched"):
                     newly_flagged.append(entry)
 
+    day30_list = sorted(day30_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
     stale_list = sorted(stale_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
 
-    log_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
-    stale_json.write_text(json.dumps(stale_list, indent=2), encoding="utf-8")
+    # Optional Day-30 user email warnings (groups multiple items per user into 1 email)
+    if args.send_day30_emails and day30_list:
+        smtp_cfg = resolve_smtp_config(args, seerr_settings)
+        if not smtp_cfg:
+            print(f"[info] Day-30 email skipped (no SMTP configured; {len(day30_list)} items queued in day30_warn_queue.json)")
+        else:
+            by_email: dict[str, list[dict]] = {}
+            for item in day30_list:
+                em = str(item.get("requester_email") or "").strip()
+                if em:
+                    by_email.setdefault(em, []).append(item)
+            ts_now = now.strftime("%Y-%m-%d %H:%M:%S")
+            sent_emails = 0
+            for email_addr, items_for_user in by_email.items():
+                req_name = items_for_user[0]["requester"]
+                lines = [
+                    f"Hi {req_name},",
+                    "",
+                    f"The following media you requested on Plex has remained unwatched/untouched for {warn_days}+ days:",
+                    "",
+                ]
+                for it in items_for_user:
+                    yr = f" ({it['year']})" if it.get("year") else ""
+                    lines.append(f"- {it['title']}{yr} [{it['size_gb']:.2f} GB, {it['days_available']:.0f} days available]")
+                lines.extend([
+                    "",
+                    "It will be scheduled for removal in two weeks if you are still not interested.",
+                    "If you still plan to watch it soon, just start watching it on Plex or let the server owner know!",
+                ])
+                try:
+                    send_smtp_email(
+                        smtp_cfg,
+                        email_addr,
+                        f"Plex Notice: Unwatched Request(s) Scheduled for Cleanup in 2 Weeks",
+                        "\n".join(lines),
+                    )
+                    sent_emails += 1
+                    for it in items_for_user:
+                        mid = int(it["media_id"])
+                        st_e = state.setdefault(str(mid), {})
+                        st_e["warned_30d_at"] = ts_now
+                        for lr in ledger:
+                            if int(lr["media_id"]) == mid:
+                                lr["warned_30d_at"] = ts_now
+                except Exception as exc:
+                    print(f"[warn] Day-30 email to {email_addr} failed: {exc}", file=sys.stderr)
+            day30_list = [x for x in day30_list if not state.get(str(x["media_id"]), {}).get("warned_30d_at")]
+            print(f"Day-30 warning emails sent: {sent_emails}")
 
-    csv_fields = [
-        "request_id", "media_id", "media_type", "title", "year", "requester", "requester_email",
-        "requested_at", "available_at", "days_available", "size_gb", "total_plays",
-        "requester_plays", "last_watched_at", "last_watched_by", "days_since_watched",
-        "stale_45d_unwatched", "user_notified_at", "deleted_at",
-    ]
-    with open(log_csv, "w", newline="", encoding="utf-8") as cf:
-        writer = csv.DictWriter(cf, fieldnames=csv_fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(ledger)
+    _save_json(day30_json, day30_list)
+    _save_json(stale_json, stale_list)
 
     total_stale_gb = round(sum(x["size_gb"] for x in stale_list), 2)
     print(
         f"Audited {len(ledger)} requests -> {len(stale_list)} unique media items unwatched >= {cutoff_days}d "
-        f"({total_stale_gb:.2f} GB reclaimable). Newly flagged: {len(newly_flagged)}."
+        f"({total_stale_gb:.2f} GB reclaimable). Newly flagged: {len(newly_flagged)}. Day-30 queue: {len(day30_list)}."
     )
 
-    if args.notify_owner and (newly_flagged or args.force_alert) and stale_list:
+    # Day-45 interactive Keep/Purge cards via seerr-discord-approver
+    bot_url = (args.bot_url or os.environ.get("SEERR_BOT_URL", "")).strip().rstrip("/")
+    bot_secret = (args.bot_secret or os.environ.get("WEBHOOK_SECRET", "")).strip()
+    if bot_url and stale_list and args.max_daily_cards > 0:
+        to_post = [x for x in stale_list if not state.get(str(x["media_id"]), {}).get("day45_posted_at")][: args.max_daily_cards]
+        posted_cnt = 0
+        ts_now = now.strftime("%Y-%m-%d %H:%M:%S")
+        hdrs = {"Authorization": f"Bearer {bot_secret}"} if bot_secret else {}
+        for item in to_post:
+            try:
+                st_code, resp_body = _http_json(f"{bot_url}/webhook/stale", hdrs, method="POST", body=item)
+                if 200 <= st_code < 300:
+                    mid = int(item["media_id"])
+                    st_e = state.setdefault(str(mid), {})
+                    st_e["day45_posted_at"] = ts_now
+                    if isinstance(resp_body, dict) and resp_body.get("message_id"):
+                        st_e["day45_message_id"] = str(resp_body["message_id"])
+                    for lr in ledger:
+                        if int(lr["media_id"]) == mid:
+                            lr["day45_posted_at"] = ts_now
+                    posted_cnt += 1
+            except Exception as exc:
+                print(f"[warn] Failed posting Day-45 card for media:{item['media_id']}: {exc}", file=sys.stderr)
+        print(f"Day-45 interactive Keep/Purge cards posted to Discord: {posted_cnt}")
+    elif args.notify_owner and (newly_flagged or args.force_alert) and stale_list:
         webhook = resolve_discord_webhook(args, seerr_settings)
         if webhook:
             lines = [
@@ -422,6 +579,20 @@ def cmd_scan(args) -> int:
             )
             print("Owner Discord notification sent:", ok)
 
+    _save_json(state_json, state)
+    _save_json(log_json, ledger)
+
+    csv_fields = [
+        "request_id", "media_id", "media_type", "title", "year", "requester", "requester_email",
+        "requested_at", "available_at", "days_available", "size_gb", "total_plays",
+        "requester_plays", "last_watched_at", "last_watched_by", "days_since_watched",
+        "stale_45d_unwatched", "warned_30d_at", "user_notified_at", "day45_posted_at", "kept_at", "deleted_at",
+    ]
+    with open(log_csv, "w", newline="", encoding="utf-8") as cf:
+        writer = csv.DictWriter(cf, fieldnames=csv_fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(ledger)
+
     return 0
 
 
@@ -430,14 +601,14 @@ def cmd_list(args) -> int:
     if not stale_path.exists():
         print("No audit data yet. Run `seerr-watch-auditor scan` first.")
         return 1
-    items = json.loads(stale_path.read_text(encoding="utf-8"))
+    items = _load_json(stale_path, [])
     if args.min_gb > 0:
         items = [x for x in items if x.get("size_gb", 0) >= args.min_gb]
     total_gb = sum(x.get("size_gb", 0) for x in items)
     print(f"=== {len(items)} UNWATCHED >= {args.days}d ITEMS ({total_gb:.2f} GB total) ===")
     print(f"{'MEDIA':>6} {'TYPE':5} {'SIZE_GB':>8} {'AVAIL_D':>7} {'PLAYS':>5} {'REQUESTER':18} {'NOTIFIED':10} TITLE")
     for x in items:
-        notified = x.get("user_notified_at", "")[:10] or "-"
+        notified = (x.get("warned_30d_at") or x.get("user_notified_at") or "")[:10] or "-"
         print(
             f"{x['media_id']:6d} {x['media_type']:5s} {x['size_gb']:8.2f} {x['days_available']:7.0f} "
             f"{x['total_plays']:5d} {str(x['requester'])[:18]:18s} {notified:10s} {x['title']}"
@@ -445,12 +616,29 @@ def cmd_list(args) -> int:
     return 0
 
 
-def _find_media_entries(data_dir: Path, media_id: int) -> list[dict]:
+def cmd_keep(args) -> int:
+    data_dir = Path(args.data_dir)
+    state_json = data_dir / "state.json"
+    state = _load_json(state_json, {})
+    ts_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    state.setdefault(str(args.media_id), {})["kept_at"] = ts_now
+    _save_json(state_json, state)
+
     log_json = data_dir / "request_log.json"
-    if not log_json.exists():
-        return []
-    rows = json.loads(log_json.read_text(encoding="utf-8"))
-    return [r for r in rows if int(r.get("media_id", -1)) == media_id]
+    if log_json.exists():
+        rows = _load_json(log_json, [])
+        for r in rows:
+            if int(r.get("media_id", -1)) == args.media_id:
+                r["kept_at"] = ts_now
+        _save_json(log_json, rows)
+
+    stale_path = data_dir / "stale_review_queue.json"
+    if stale_path.exists():
+        srows = [sr for sr in _load_json(stale_path, []) if int(sr.get("media_id", -1)) != args.media_id]
+        _save_json(stale_path, srows)
+
+    print(f"Marked media_id={args.media_id} kept_at={ts_now} (excluded from future purge alerts).")
+    return 0
 
 
 def cmd_notify(args) -> int:
@@ -459,7 +647,7 @@ def cmd_notify(args) -> int:
     if not log_json.exists():
         print("No request_log.json found. Run `scan` first.", file=sys.stderr)
         return 1
-    rows = json.loads(log_json.read_text(encoding="utf-8"))
+    rows = _load_json(log_json, [])
     matches = [r for r in rows if int(r.get("media_id", -1)) == args.media_id]
     if not matches:
         print(f"media_id={args.media_id} not found in request_log.json", file=sys.stderr)
@@ -469,23 +657,28 @@ def cmd_notify(args) -> int:
     ts_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for r in matches:
         r["user_notified_at"] = ts_now
-    log_json.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    _save_json(log_json, rows)
+
+    state_json = data_dir / "state.json"
+    state = _load_json(state_json, {})
+    state.setdefault(str(args.media_id), {})["user_notified_at"] = ts_now
+    _save_json(state_json, state)
 
     stale_path = data_dir / "stale_review_queue.json"
     if stale_path.exists():
-        srows = json.loads(stale_path.read_text(encoding="utf-8"))
+        srows = _load_json(stale_path, [])
         for sr in srows:
             if int(sr.get("media_id", -1)) == args.media_id:
                 sr["user_notified_at"] = ts_now
-        stale_path.write_text(json.dumps(srows, indent=2), encoding="utf-8")
+        _save_json(stale_path, srows)
 
     msg_text = (
         f"Hi {item['requester']}, your Plex request '{item['title']}' ({item['size_gb']:.2f} GB) "
-        f"has not been watched in {item['days_available']:.0f}+ days and is queued for removal to free NAS space. "
-        f"Let me know if you still plan to watch it soon!"
+        f"has remained unwatched/untouched for {item['days_available']:.0f}+ days and will be removed in two weeks "
+        f"if you are still not interested. Let me know if you plan to watch it soon!"
     )
 
-    seerr_settings = json.loads(Path(args.seerr_config).read_text(encoding="utf-8")) if os.path.exists(args.seerr_config) else {}
+    seerr_settings = _load_json(Path(args.seerr_config), {})
     webhook = resolve_discord_webhook(args, seerr_settings)
     if webhook:
         send_discord_webhook(
@@ -498,18 +691,9 @@ def cmd_notify(args) -> int:
             color=0x3498DB,
         )
 
-    if args.smtp_host and item.get("requester_email"):
-        em = EmailMessage()
-        em["Subject"] = f"Plex Cleanup Notice: {item['title']}"
-        em["From"] = args.smtp_from or "plex@localhost"
-        em["To"] = item["requester_email"]
-        em.set_content(msg_text)
-        with smtplib.SMTP(args.smtp_host, args.smtp_port, timeout=10) as smtp:
-            if args.smtp_tls:
-                smtp.starttls()
-            if args.smtp_user and args.smtp_pass:
-                smtp.login(args.smtp_user, args.smtp_pass)
-            smtp.send_message(em)
+    smtp_cfg = resolve_smtp_config(args, seerr_settings)
+    if smtp_cfg and item.get("requester_email"):
+        send_smtp_email(smtp_cfg, item["requester_email"], f"Plex Cleanup Notice: {item['title']}", msg_text)
         print(f"Sent SMTP email to {item['requester_email']}")
 
     print(f"Marked user_notified_at={ts_now} for media_id={args.media_id} ({item['requester']} / {item['requester_email']})")
@@ -526,7 +710,7 @@ def cmd_delete(args) -> int:
     if not log_json.exists():
         print("No request_log.json found. Run `scan` first.", file=sys.stderr)
         return 1
-    rows = json.loads(log_json.read_text(encoding="utf-8"))
+    rows = _load_json(log_json, [])
     matches = [r for r in rows if int(r.get("media_id", -1)) == args.media_id]
     if not matches:
         print(f"media_id={args.media_id} not found in request_log.json", file=sys.stderr)
@@ -545,23 +729,29 @@ def cmd_delete(args) -> int:
             _http_json(f"{args.sonarr_url.rstrip('/')}/api/v3/series/{arr_id}?deleteFiles=true", {"X-Api-Key": skey}, method="DELETE")
             print(f"Deleted Sonarr series id={arr_id} + files ({item['title']})")
 
-    seerr_settings = json.loads(Path(args.seerr_config).read_text(encoding="utf-8"))
-    seerr_key = seerr_settings["main"]["apiKey"]
-    try:
-        _http_json(f"{args.seerr_url.rstrip('/')}/api/v1/media/{args.media_id}", {"X-Api-Key": seerr_key}, method="DELETE")
-        print(f"Cleared Seerr media_id={args.media_id}")
-    except urllib.error.HTTPError as exc:
-        print(f"[warn] Seerr media delete HTTP {exc.code}", file=sys.stderr)
+    seerr_settings = _load_json(Path(args.seerr_config), {})
+    seerr_key = seerr_settings.get("main", {}).get("apiKey", "")
+    if seerr_key:
+        try:
+            _http_json(f"{args.seerr_url.rstrip('/')}/api/v1/media/{args.media_id}", {"X-Api-Key": seerr_key}, method="DELETE")
+            print(f"Cleared Seerr media_id={args.media_id}")
+        except urllib.error.HTTPError as exc:
+            print(f"[warn] Seerr media delete HTTP {exc.code}", file=sys.stderr)
 
     ts_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for r in matches:
         r["deleted_at"] = ts_now
-    log_json.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    _save_json(log_json, rows)
+
+    state_json = data_dir / "state.json"
+    state = _load_json(state_json, {})
+    state.setdefault(str(args.media_id), {})["deleted_at"] = ts_now
+    _save_json(state_json, state)
 
     stale_path = data_dir / "stale_review_queue.json"
     if stale_path.exists():
-        srows = [sr for sr in json.loads(stale_path.read_text(encoding="utf-8")) if int(sr.get("media_id", -1)) != args.media_id]
-        stale_path.write_text(json.dumps(srows, indent=2), encoding="utf-8")
+        srows = [sr for sr in _load_json(stale_path, []) if int(sr.get("media_id", -1)) != args.media_id]
+        _save_json(stale_path, srows)
     return 0
 
 
@@ -578,22 +768,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--radarr-url", default=os.environ.get("RADARR_URL", "http://127.0.0.1:7878"))
     p.add_argument("--sonarr-url", default=os.environ.get("SONARR_URL", "http://127.0.0.1:8989"))
     p.add_argument("--data-dir", default=defs["data_dir"])
-    p.add_argument("--days", type=int, default=45, help="Unwatched threshold in days (default: 45)")
+    p.add_argument("--days", type=int, default=45, help="Unwatched purge-review threshold in days (default: 45)")
+    p.add_argument("--warn-days", type=int, default=30, help="Unwatched email-warning threshold in days (default: 30)")
     p.add_argument("--discord-webhook", default="", help="Override Discord webhook URL")
 
     sub = p.add_subparsers(dest="command", required=True)
     sc = sub.add_parser("scan", help="Scan Seerr + Tautulli + Arr and update audit logs")
     sc.add_argument("--notify-owner", action="store_true", help="Send Discord summary if newly flagged items exist")
     sc.add_argument("--force-alert", action="store_true", help="Send Discord summary even if no new stale items")
+    sc.add_argument("--send-day30-emails", action="store_true", help="Email requesters at Day 30-44 with 2-week notice (requires SMTP)")
+    sc.add_argument("--warn-overdue", action="store_true", help="Also include >=45d legacy items in Day-30 email queue")
+    sc.add_argument("--bot-url", default="", help="seerr-discord-approver base URL (e.g. http://127.0.0.1:8088)")
+    sc.add_argument("--bot-secret", default="", help="Bearer secret for seerr-discord-approver")
+    sc.add_argument("--max-daily-cards", type=int, default=5, help="Max Day-45 Keep/Purge cards to post per scan")
 
     ls = sub.add_parser("list", help="List stale unwatched requested items")
     ls.add_argument("--min-gb", type=float, default=0.0, help="Filter items >= N GB")
+
+    kp = sub.add_parser("keep", help="Mark a media_id as kept (exclude from future purge alerts)")
+    kp.add_argument("media_id", type=int)
 
     nf = sub.add_parser("notify", help="Log user notification (and optional SMTP email / Discord note) for a media_id")
     nf.add_argument("media_id", type=int)
     nf.add_argument("--smtp-host", default=os.environ.get("SMTP_HOST", ""))
     nf.add_argument("--smtp-port", type=int, default=int(os.environ.get("SMTP_PORT", "587")))
     nf.add_argument("--smtp-tls", action="store_true")
+    nf.add_argument("--smtp-ssl", action="store_true")
     nf.add_argument("--smtp-from", default=os.environ.get("SMTP_FROM", ""))
     nf.add_argument("--smtp-user", default=os.environ.get("SMTP_USER", ""))
     nf.add_argument("--smtp-pass", default=os.environ.get("SMTP_PASS", ""))
@@ -610,6 +810,8 @@ def main() -> int:
         return cmd_scan(args)
     if args.command == "list":
         return cmd_list(args)
+    if args.command == "keep":
+        return cmd_keep(args)
     if args.command == "notify":
         return cmd_notify(args)
     if args.command == "delete":

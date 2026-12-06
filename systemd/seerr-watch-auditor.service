@@ -4,4 +4,6 @@ After=network-online.target docker.service
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/seerr-watch-auditor --days 45 scan --notify-owner
+EnvironmentFile=-/srv/media/request-auditor/smtp.env
+EnvironmentFile=-/srv/media/seerr-discord-approver/.env
+ExecStart=%h/.local/bin/seerr-watch-auditor --seerr-url http://127.0.0.1:5055 --radarr-url http://127.0.0.1:7878 --sonarr-url http://127.0.0.1:8989 --days 45 --warn-days 30 scan --send-day30-emails --bot-url http://127.0.0.1:8088 --max-daily-cards 5
