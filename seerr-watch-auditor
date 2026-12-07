@@ -108,6 +108,123 @@ def _norm_title(title: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", "", title.lower())
 
 
+def _tokenize(text: str | None) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t]
+
+
+def _sab_slot_matches(filename: str, title: str, media_type: str, year: str = "") -> bool:
+    t_tokens = _tokenize(title)
+    if not t_tokens or len("".join(t_tokens)) < 4:
+        return False
+    f_tokens = _tokenize(filename)
+    if len(f_tokens) < len(t_tokens) or f_tokens[: len(t_tokens)] != t_tokens:
+        return False
+    rest = f_tokens[len(t_tokens) :]
+    if not rest:
+        return True
+    nxt = rest[0]
+    if media_type == "tv":
+        if re.match(r"^s\d{1,2}(e\d{1,3})?$", nxt) or nxt in ("season", "complete"):
+            return True
+        if re.match(r"^(19|20)\d{2}$", nxt) and len(rest) >= 2:
+            if re.match(r"^s\d{1,2}(e\d{1,3})?$", rest[1]) or rest[1] in ("season", "complete"):
+                return True
+        return False
+    if year and nxt == str(year):
+        return True
+    if re.match(r"^(19|20)\d{2}$", nxt):
+        return True
+    return nxt in ("2160p", "1080p", "720p", "4k", "uhd", "remux", "bluray", "web", "webdl", "webrip")
+
+
+def _sweep_sabnzbd_queue(arr_url: str, arr_key: str, title: str, media_type: str, year: str = "") -> int:
+    if not title or len("".join(_tokenize(title))) < 4:
+        return 0
+    targets: list[tuple[str, str]] = []
+    env_sab_url = os.environ.get("SABNZBD_URL", "").strip().rstrip("/")
+    env_sab_key = os.environ.get("SABNZBD_API_KEY", "").strip()
+    if env_sab_url and env_sab_key:
+        targets.append((env_sab_url, env_sab_key))
+    else:
+        try:
+            _, clients = _http_json(f"{arr_url.rstrip('/')}/api/v3/downloadclient", {"X-Api-Key": arr_key})
+            if isinstance(clients, list):
+                for cl in clients:
+                    if not cl.get("enable") or str(cl.get("implementation") or "").lower() != "sabnzbd":
+                        continue
+                    fmap = {f.get("name"): f.get("value") for f in (cl.get("fields") or []) if isinstance(f, dict)}
+                    host = str(fmap.get("host") or "").strip()
+                    port = fmap.get("port") or 8080
+                    api_key = str(fmap.get("apiKey") or "").strip()
+                    use_ssl = bool(fmap.get("useSsl"))
+                    url_base = str(fmap.get("urlBase") or "").strip().strip("/")
+                    if host and api_key:
+                        scheme = "https" if use_ssl else "http"
+                        suffix = f"/{url_base}" if url_base else ""
+                        targets.append((f"{scheme}://{host}:{port}{suffix}", api_key))
+                        if host not in ("127.0.0.1", "localhost"):
+                            targets.append((f"{scheme}://127.0.0.1:{port}{suffix}", api_key))
+        except Exception as exc:
+            print(f"[warn] Could not inspect Arr download clients for SABnzbd sweep: {exc}", file=sys.stderr)
+
+    removed = 0
+    for sab_base, sab_key in targets:
+        try:
+            q_url = f"{sab_base}/api?mode=queue&output=json&apikey={urllib.parse.quote(sab_key)}"
+            _, qbody = _http_json(q_url)
+            if not isinstance(qbody, dict):
+                continue
+            for slot in (qbody.get("queue") or {}).get("slots") or []:
+                fname = str(slot.get("filename") or "")
+                nzo_id = str(slot.get("nzo_id") or "")
+                if nzo_id and _sab_slot_matches(fname, title, media_type, year):
+                    del_url = (
+                        f"{sab_base}/api?mode=queue&name=delete&value={urllib.parse.quote(nzo_id)}"
+                        f"&del_files=1&output=json&apikey={urllib.parse.quote(sab_key)}"
+                    )
+                    _http_json(del_url)
+                    removed += 1
+                    print(f"Cancelled queued SABnzbd job {nzo_id} ({fname})")
+            break
+        except Exception:
+            continue
+    return removed
+
+
+def _get_seerr_admin_user_id(seerr_url: str, seerr_key: str) -> int:
+    try:
+        _, body = _http_json(f"{seerr_url.rstrip('/')}/api/v1/auth/me", {"X-Api-Key": seerr_key})
+        if isinstance(body, dict) and body.get("id"):
+            return int(body["id"])
+    except Exception:
+        pass
+    return 1
+
+
+def _blocklist_in_seerr(seerr_url: str, seerr_key: str, tmdb_id: int, media_type: str, title: str) -> bool:
+    admin_id = _get_seerr_admin_user_id(seerr_url, seerr_key)
+    payload = {
+        "tmdbId": int(tmdb_id),
+        "mediaType": media_type,
+        "title": title or f"{media_type.upper()} #{tmdb_id}",
+        "user": admin_id,
+    }
+    hdrs = {"X-Api-Key": seerr_key}
+    for ep in ("blocklist", "blacklist"):
+        try:
+            st, _ = _http_json(f"{seerr_url.rstrip('/')}/api/v1/{ep}", hdrs, method="POST", body=payload)
+            if st in (200, 201, 204):
+                return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 412:
+                return True
+            if exc.code == 404 and ep == "blocklist":
+                continue
+            print(f"[warn] Seerr /{ep} POST returned HTTP {exc.code}", file=sys.stderr)
+            return False
+    return False
+
+
 def _load_json(path: Path, default):
     if not path.exists():
         return default
@@ -751,51 +868,248 @@ def cmd_delete(args) -> int:
         return 2
     data_dir = Path(args.data_dir)
     log_json = data_dir / "request_log.json"
-    if not log_json.exists():
-        print("No request_log.json found. Run `scan` first.", file=sys.stderr)
-        return 1
-    rows = _load_json(log_json, [])
+    rows = _load_json(log_json, []) if log_json.exists() else []
     matches = [r for r in rows if int(r.get("media_id", -1)) == args.media_id]
-    if not matches:
-        print(f"media_id={args.media_id} not found in request_log.json", file=sys.stderr)
-        return 1
-    item = matches[0]
-    arr_id = item.get("arr_id")
-    mtype = item.get("media_type")
-
-    if arr_id:
-        if mtype == "movie":
-            rkey = _read_xml_apikey(args.radarr_config)
-            _http_json(f"{args.radarr_url.rstrip('/')}/api/v3/movie/{arr_id}?deleteFiles=true", {"X-Api-Key": rkey}, method="DELETE")
-            print(f"Deleted Radarr movie id={arr_id} + files ({item['title']})")
-        else:
-            skey = _read_xml_apikey(args.sonarr_config)
-            _http_json(f"{args.sonarr_url.rstrip('/')}/api/v3/series/{arr_id}?deleteFiles=true", {"X-Api-Key": skey}, method="DELETE")
-            print(f"Deleted Sonarr series id={arr_id} + files ({item['title']})")
+    item = dict(matches[0]) if matches else {}
 
     seerr_settings = _load_json(Path(args.seerr_config), {})
     seerr_key = seerr_settings.get("main", {}).get("apiKey", "")
+    seerr_base = args.seerr_url.rstrip("/")
+
+    mtype = str(item.get("media_type") or "")
+    tmdb_id = item.get("tmdb_id")
+    tvdb_id = item.get("tvdb_id")
+    arr_id = item.get("arr_id")
+    title = str(item.get("title") or "")
+    year = str(item.get("year") or "")
+
+    if seerr_key and (not tmdb_id or not mtype or (mtype == "tv" and not tvdb_id) or not arr_id):
+        try:
+            _, mbody = _http_json(f"{seerr_base}/api/v1/media/{args.media_id}", {"X-Api-Key": seerr_key})
+            if isinstance(mbody, dict):
+                mtype = mtype or str(mbody.get("mediaType") or "movie")
+                tmdb_id = tmdb_id or mbody.get("tmdbId")
+                tvdb_id = tvdb_id or mbody.get("tvdbId")
+                arr_id = arr_id or mbody.get("externalServiceId")
+        except Exception as exc:
+            if not item:
+                print(f"media_id={args.media_id} not found in request_log.json or Seerr ({exc})", file=sys.stderr)
+                return 1
+
+    if not mtype:
+        print(f"media_id={args.media_id} not found in request_log.json", file=sys.stderr)
+        return 1
+
+    if seerr_key and tmdb_id and (not title or (mtype == "tv" and not tvdb_id) or not year):
+        try:
+            _, dbody = _http_json(f"{seerr_base}/api/v1/{mtype}/{int(tmdb_id)}", {"X-Api-Key": seerr_key})
+            if isinstance(dbody, dict):
+                title = title or str(dbody.get("title") or dbody.get("name") or "")
+                d_str = str(dbody.get("releaseDate") or dbody.get("firstAirDate") or "")
+                if not year and len(d_str) >= 4:
+                    year = d_str[:4]
+                if mtype == "tv" and not tvdb_id:
+                    tvdb_id = (dbody.get("externalIds") or {}).get("tvdbId")
+        except Exception:
+            pass
+
+    blocklist_enabled = not getattr(args, "no_blocklist", False)
+    queue_cancelled = 0
+
+    if mtype == "movie":
+        rkey = _read_xml_apikey(args.radarr_config)
+        rbase = args.radarr_url.rstrip("/")
+        if rkey:
+            rhdr = {"X-Api-Key": rkey}
+            if not arr_id and tmdb_id:
+                try:
+                    _, lbody = _http_json(f"{rbase}/api/v3/movie?tmdbId={int(tmdb_id)}", rhdr)
+                    if isinstance(lbody, list) and lbody:
+                        arr_id = int(lbody[0]["id"])
+                        title = title or str(lbody[0].get("title") or "")
+                        year = year or str(lbody[0].get("year") or "")
+                except Exception:
+                    pass
+            if arr_id:
+                try:
+                    _, qbody = _http_json(f"{rbase}/api/v3/queue?pageSize=200&includeUnknownMovieItems=true", rhdr)
+                    qids = {
+                        int(rec["id"])
+                        for rec in (qbody.get("records") or [])
+                        if rec.get("id") is not None and rec.get("movieId") == int(arr_id)
+                    }
+                    for qid in qids:
+                        _http_json(f"{rbase}/api/v3/queue/{qid}?removeFromClient=true&blocklist=false", rhdr, method="DELETE")
+                        queue_cancelled += 1
+                except Exception as exc:
+                    print(f"[warn] Radarr queue cancel failed: {exc}", file=sys.stderr)
+            queue_cancelled += _sweep_sabnzbd_queue(rbase, rkey, title, "movie", year)
+            if arr_id:
+                excl_qs = "&addImportExclusion=true" if blocklist_enabled else ""
+                try:
+                    _http_json(f"{rbase}/api/v3/movie/{int(arr_id)}?deleteFiles=true{excl_qs}", rhdr, method="DELETE")
+                    print(f"Deleted Radarr movie id={arr_id} + files ({title})")
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+            if blocklist_enabled and tmdb_id:
+                try:
+                    _, excl = _http_json(f"{rbase}/api/v3/exclusions", rhdr)
+                    existing = {int(x.get("tmdbId", -1)) for x in excl if isinstance(x, dict)} if isinstance(excl, list) else set()
+                    if int(tmdb_id) not in existing:
+                        yr_int = int(year) if str(year).isdigit() else 0
+                        _http_json(
+                            f"{rbase}/api/v3/exclusions",
+                            rhdr,
+                            method="POST",
+                            body={"tmdbId": int(tmdb_id), "movieTitle": title or f"TMDB {tmdb_id}", "movieYear": yr_int},
+                        )
+                        print(f"Added Radarr import exclusion for tmdb={tmdb_id} ({title})")
+                except Exception as exc:
+                    print(f"[warn] Radarr exclusion check failed: {exc}", file=sys.stderr)
+    else:
+        skey = _read_xml_apikey(args.sonarr_config)
+        sbase = args.sonarr_url.rstrip("/")
+        if skey:
+            shdr = {"X-Api-Key": skey}
+            if not arr_id and tvdb_id:
+                try:
+                    _, lbody = _http_json(f"{sbase}/api/v3/series?tvdbId={int(tvdb_id)}", shdr)
+                    if isinstance(lbody, list) and lbody:
+                        arr_id = int(lbody[0]["id"])
+                        title = title or str(lbody[0].get("title") or "")
+                        year = year or str(lbody[0].get("year") or "")
+                except Exception:
+                    pass
+            if arr_id:
+                try:
+                    _, qbody = _http_json(f"{sbase}/api/v3/queue?pageSize=200&includeUnknownSeriesItems=true", shdr)
+                    qids = {
+                        int(rec["id"])
+                        for rec in (qbody.get("records") or [])
+                        if rec.get("id") is not None and rec.get("seriesId") == int(arr_id)
+                    }
+                    for qid in qids:
+                        _http_json(f"{sbase}/api/v3/queue/{qid}?removeFromClient=true&blocklist=false", shdr, method="DELETE")
+                        queue_cancelled += 1
+                except Exception as exc:
+                    print(f"[warn] Sonarr queue cancel failed: {exc}", file=sys.stderr)
+            queue_cancelled += _sweep_sabnzbd_queue(sbase, skey, title, "tv", year)
+            if arr_id:
+                excl_qs = "&addImportListExclusion=true" if blocklist_enabled else ""
+                try:
+                    _http_json(f"{sbase}/api/v3/series/{int(arr_id)}?deleteFiles=true{excl_qs}", shdr, method="DELETE")
+                    print(f"Deleted Sonarr series id={arr_id} + files ({title})")
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+            if blocklist_enabled and tvdb_id:
+                try:
+                    _, excl = _http_json(f"{sbase}/api/v3/importlistexclusion", shdr)
+                    existing = {int(x.get("tvdbId", -1)) for x in excl if isinstance(x, dict)} if isinstance(excl, list) else set()
+                    if int(tvdb_id) not in existing:
+                        _http_json(
+                            f"{sbase}/api/v3/importlistexclusion",
+                            shdr,
+                            method="POST",
+                            body={"tvdbId": int(tvdb_id), "title": title or f"TVDB {tvdb_id}"},
+                        )
+                        print(f"Added Sonarr import exclusion for tvdb={tvdb_id} ({title})")
+                except Exception as exc:
+                    print(f"[warn] Sonarr exclusion check failed: {exc}", file=sys.stderr)
+
+    if queue_cancelled:
+        print(f"Cancelled {queue_cancelled} active/queued download(s) before deletion.")
+
+    # Clear Seerr media row FIRST (Blocklist -> Media has ON DELETE CASCADE), then blocklist
+    blocklisted = False
     if seerr_key:
         try:
-            _http_json(f"{args.seerr_url.rstrip('/')}/api/v1/media/{args.media_id}", {"X-Api-Key": seerr_key}, method="DELETE")
+            _http_json(f"{seerr_base}/api/v1/media/{args.media_id}", {"X-Api-Key": seerr_key}, method="DELETE")
             print(f"Cleared Seerr media_id={args.media_id}")
         except urllib.error.HTTPError as exc:
-            print(f"[warn] Seerr media delete HTTP {exc.code}", file=sys.stderr)
+            if exc.code != 404:
+                print(f"[warn] Seerr media delete HTTP {exc.code}", file=sys.stderr)
+
+        if blocklist_enabled and tmdb_id:
+            blocklisted = _blocklist_in_seerr(seerr_base, seerr_key, int(tmdb_id), mtype, title)
+            if blocklisted:
+                print(f"Blocklisted {mtype} tmdb={tmdb_id} ({title}) in Seerr (blocks Plex Watchlist re-requests)")
 
     ts_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    for r in matches:
-        r["deleted_at"] = ts_now
-    _save_json(log_json, rows)
+    if matches:
+        for r in matches:
+            r["deleted_at"] = ts_now
+            r["blocklisted"] = blocklisted
+        _save_json(log_json, rows)
 
     state_json = data_dir / "state.json"
     state = _load_json(state_json, {})
-    state.setdefault(str(args.media_id), {})["deleted_at"] = ts_now
+    st_entry = state.setdefault(str(args.media_id), {})
+    st_entry["deleted_at"] = ts_now
+    st_entry["blocklisted"] = blocklisted
     _save_json(state_json, state)
 
     stale_path = data_dir / "stale_review_queue.json"
     if stale_path.exists():
         srows = [sr for sr in _load_json(stale_path, []) if int(sr.get("media_id", -1)) != args.media_id]
         _save_json(stale_path, srows)
+    return 0
+
+
+def cmd_unblock(args) -> int:
+    seerr_settings = _load_json(Path(args.seerr_config), {})
+    seerr_key = seerr_settings.get("main", {}).get("apiKey", "")
+    seerr_base = args.seerr_url.rstrip("/")
+    mtype = args.media_type
+    tmdb_id = int(args.tmdb_id)
+    tvdb_id = args.tvdb_id
+
+    if seerr_key:
+        if mtype == "tv" and not tvdb_id:
+            try:
+                _, dbody = _http_json(f"{seerr_base}/api/v1/tv/{tmdb_id}", {"X-Api-Key": seerr_key})
+                if isinstance(dbody, dict):
+                    tvdb_id = (dbody.get("externalIds") or {}).get("tvdbId")
+            except Exception:
+                pass
+        removed_seerr = False
+        for ep in ("blocklist", "blacklist"):
+            try:
+                _http_json(f"{seerr_base}/api/v1/{ep}/{tmdb_id}?mediaType={mtype}", {"X-Api-Key": seerr_key}, method="DELETE")
+                removed_seerr = True
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                print(f"[warn] Seerr DELETE /{ep}/{tmdb_id} HTTP {exc.code}", file=sys.stderr)
+                break
+        print(f"Seerr blocklist ({mtype} tmdb={tmdb_id}): {'removed' if removed_seerr else 'not found'}")
+
+    if mtype == "movie":
+        rkey = _read_xml_apikey(args.radarr_config)
+        rbase = args.radarr_url.rstrip("/")
+        if rkey:
+            rhdr = {"X-Api-Key": rkey}
+            _, excl = _http_json(f"{rbase}/api/v3/exclusions", rhdr)
+            removed = 0
+            for ex in excl if isinstance(excl, list) else []:
+                if int(ex.get("tmdbId", -1)) == tmdb_id and ex.get("id") is not None:
+                    _http_json(f"{rbase}/api/v3/exclusions/{ex['id']}", rhdr, method="DELETE")
+                    removed += 1
+            print(f"Radarr exclusions removed: {removed}")
+    elif tvdb_id:
+        skey = _read_xml_apikey(args.sonarr_config)
+        sbase = args.sonarr_url.rstrip("/")
+        if skey:
+            shdr = {"X-Api-Key": skey}
+            _, excl = _http_json(f"{sbase}/api/v3/importlistexclusion", shdr)
+            removed = 0
+            for ex in excl if isinstance(excl, list) else []:
+                if int(ex.get("tvdbId", -1)) == int(tvdb_id) and ex.get("id") is not None:
+                    _http_json(f"{sbase}/api/v3/importlistexclusion/{ex['id']}", shdr, method="DELETE")
+                    removed += 1
+            print(f"Sonarr import exclusions removed: {removed}")
     return 0
 
 
@@ -843,9 +1157,15 @@ def build_parser() -> argparse.ArgumentParser:
     nf.add_argument("--smtp-user", default=os.environ.get("SMTP_USER", ""))
     nf.add_argument("--smtp-pass", default=os.environ.get("SMTP_PASS", ""))
 
-    dl = sub.add_parser("delete", help="Delete files via Radarr/Sonarr and clear Seerr media (requires --confirm)")
+    dl = sub.add_parser("delete", help="Cancel queued downloads, delete files via Radarr/Sonarr with exclusion, and blocklist in Seerr (requires --confirm)")
     dl.add_argument("media_id", type=int)
     dl.add_argument("--confirm", action="store_true", required=True)
+    dl.add_argument("--no-blocklist", action="store_true", help="Skip adding Seerr blocklist and Arr import-list exclusion")
+
+    ub = sub.add_parser("unblock", help="Remove a title from Seerr blocklist and Radarr/Sonarr import-list exclusions")
+    ub.add_argument("media_type", choices=("movie", "tv"))
+    ub.add_argument("tmdb_id", type=int)
+    ub.add_argument("--tvdb-id", type=int, default=None, help="Optional TVDB ID for Sonarr exclusion removal (auto-resolved via Seerr if omitted)")
     return p
 
 
@@ -861,6 +1181,8 @@ def main() -> int:
         return cmd_notify(args)
     if args.command == "delete":
         return cmd_delete(args)
+    if args.command == "unblock":
+        return cmd_unblock(args)
     return 2
 
 
