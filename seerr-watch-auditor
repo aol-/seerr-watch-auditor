@@ -23,6 +23,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -137,57 +138,184 @@ def _sab_slot_matches(filename: str, title: str, media_type: str, year: str = ""
     return nxt in ("2160p", "1080p", "720p", "4k", "uhd", "remux", "bluray", "web", "webdl", "webrip")
 
 
-def _sweep_sabnzbd_queue(arr_url: str, arr_key: str, title: str, media_type: str, year: str = "") -> int:
-    if not title or len("".join(_tokenize(title))) < 4:
-        return 0
-    targets: list[tuple[str, str]] = []
-    env_sab_url = os.environ.get("SABNZBD_URL", "").strip().rstrip("/")
-    env_sab_key = os.environ.get("SABNZBD_API_KEY", "").strip()
-    if env_sab_url and env_sab_key:
-        targets.append((env_sab_url, env_sab_key))
-    else:
-        try:
-            _, clients = _http_json(f"{arr_url.rstrip('/')}/api/v3/downloadclient", {"X-Api-Key": arr_key})
-            if isinstance(clients, list):
-                for cl in clients:
-                    if not cl.get("enable") or str(cl.get("implementation") or "").lower() != "sabnzbd":
-                        continue
-                    fmap = {f.get("name"): f.get("value") for f in (cl.get("fields") or []) if isinstance(f, dict)}
-                    host = str(fmap.get("host") or "").strip()
-                    port = fmap.get("port") or 8080
-                    api_key = str(fmap.get("apiKey") or "").strip()
-                    use_ssl = bool(fmap.get("useSsl"))
-                    url_base = str(fmap.get("urlBase") or "").strip().strip("/")
-                    if host and api_key:
-                        scheme = "https" if use_ssl else "http"
-                        suffix = f"/{url_base}" if url_base else ""
-                        targets.append((f"{scheme}://{host}:{port}{suffix}", api_key))
-                        if host not in ("127.0.0.1", "localhost"):
-                            targets.append((f"{scheme}://127.0.0.1:{port}{suffix}", api_key))
-        except Exception as exc:
-            print(f"[warn] Could not inspect Arr download clients for SABnzbd sweep: {exc}", file=sys.stderr)
+def _is_masked_secret(val: str) -> bool:
+    s = (val or "").strip()
+    return not s or "*" in s
 
-    removed = 0
-    for sab_base, sab_key in targets:
+
+def _read_sabnzbd_ini_apikey(ini_path: str = "") -> str:
+    candidates: list[str] = []
+    if ini_path:
+        candidates.append(ini_path)
+    env_ini = os.environ.get("SABNZBD_INI_PATH", "").strip()
+    if env_ini:
+        candidates.append(env_ini)
+    candidates.extend(
+        [
+            "/sabnzbd-config/sabnzbd.ini",
+            "/container/SABnzbd/sabnzbd.ini",
+            "/config/sabnzbd.ini",
+            "/opt/sabnzbd/sabnzbd.ini",
+            "~/.sabnzbd/sabnzbd.ini",
+        ]
+    )
+    seen: set[str] = set()
+    for raw in candidates:
+        p = Path(raw).expanduser()
+        ps = str(p)
+        if ps in seen or not p.is_file():
+            continue
+        seen.add(ps)
         try:
-            q_url = f"{sab_base}/api?mode=queue&output=json&apikey={urllib.parse.quote(sab_key)}"
-            _, qbody = _http_json(q_url)
-            if not isinstance(qbody, dict):
-                continue
-            for slot in (qbody.get("queue") or {}).get("slots") or []:
-                fname = str(slot.get("filename") or "")
-                nzo_id = str(slot.get("nzo_id") or "")
-                if nzo_id and _sab_slot_matches(fname, title, media_type, year):
-                    del_url = (
-                        f"{sab_base}/api?mode=queue&name=delete&value={urllib.parse.quote(nzo_id)}"
-                        f"&del_files=1&output=json&apikey={urllib.parse.quote(sab_key)}"
-                    )
-                    _http_json(del_url)
-                    removed += 1
-                    print(f"Cancelled queued SABnzbd job {nzo_id} ({fname})")
-            break
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"^\s*api_key\s*=\s*([0-9a-fA-F]{16,64})\s*$", text, re.MULTILINE)
+            if m and not _is_masked_secret(m.group(1)):
+                return m.group(1).strip()
         except Exception:
             continue
+    return ""
+
+
+def _discover_sab_clients_from_arr_db(arr_cfg_path: str) -> list[tuple[str, str]]:
+    if not arr_cfg_path:
+        return []
+    cfg_dir = Path(arr_cfg_path).expanduser().parent
+    out: list[tuple[str, str]] = []
+    for db_name in ("radarr.db", "sonarr.db"):
+        db_path = cfg_dir / db_name
+        if not db_path.is_file():
+            continue
+        rows = []
+        for uri in (f"file:{db_path}?mode=ro", f"file:{db_path}?mode=ro&immutable=1"):
+            try:
+                with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as con:
+                    rows = list(con.execute("SELECT Implementation, Enable, Settings FROM DownloadClients"))
+                break
+            except Exception:
+                continue
+        for impl, enabled, raw_settings in rows:
+            if not enabled or str(impl or "").lower() != "sabnzbd":
+                continue
+            try:
+                cfg = json.loads(raw_settings or "{}")
+            except Exception:
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            host = str(cfg.get("host") or "").strip()
+            port = cfg.get("port") or 8080
+            api_key = str(cfg.get("apiKey") or "").strip()
+            use_ssl = bool(cfg.get("useSsl"))
+            url_base = str(cfg.get("urlBase") or "").strip().strip("/")
+            if host and not _is_masked_secret(api_key):
+                scheme = "https" if use_ssl else "http"
+                base = f"{scheme}://{host}:{port}" + (f"/{url_base}" if url_base else "")
+                pair = (base.rstrip("/"), api_key)
+                if pair not in out:
+                    out.append(pair)
+    return out
+
+
+def _sweep_sabnzbd_queue(
+    arr_url: str,
+    arr_key: str,
+    title: str,
+    media_type: str,
+    year: str = "",
+    arr_cfg_path: str = "",
+) -> int:
+    if not title or len("".join(_tokenize(title))) < 4:
+        return 0
+    target_groups: list[tuple[list[str], str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+
+    def _add_target(base: str, key: str) -> None:
+        b = (base or "").strip().rstrip("/")
+        k = (key or "").strip()
+        if not b or _is_masked_secret(k) or (b, k) in seen_targets:
+            return
+        seen_targets.add((b, k))
+        urls = [b]
+        parsed = urllib.parse.urlparse(b)
+        if parsed.scheme and parsed.hostname and parsed.hostname not in ("127.0.0.1", "localhost"):
+            port_part = f":{parsed.port}" if parsed.port else ""
+            fallback_url = f"{parsed.scheme}://127.0.0.1{port_part}{parsed.path}".rstrip("/")
+            if fallback_url not in urls:
+                urls.append(fallback_url)
+        target_groups.append((urls, k))
+
+    env_sab_url = os.environ.get("SABNZBD_URL", "").strip().rstrip("/")
+    env_sab_key = os.environ.get("SABNZBD_API_KEY", "").strip()
+    fallback_key = env_sab_key if not _is_masked_secret(env_sab_key) else _read_sabnzbd_ini_apikey()
+    if env_sab_url and fallback_key:
+        _add_target(env_sab_url, fallback_key)
+    else:
+        for db_base, db_key in _discover_sab_clients_from_arr_db(arr_cfg_path):
+            _add_target(db_base, db_key)
+            if not fallback_key:
+                fallback_key = db_key
+
+        if not target_groups:
+            masked_skipped = False
+            try:
+                _, clients = _http_json(f"{arr_url.rstrip('/')}/api/v3/downloadclient", {"X-Api-Key": arr_key})
+                if isinstance(clients, list):
+                    for cl in clients:
+                        if not cl.get("enable") or str(cl.get("implementation") or "").lower() != "sabnzbd":
+                            continue
+                        fmap = {
+                            f.get("name"): f.get("value") for f in (cl.get("fields") or []) if isinstance(f, dict)
+                        }
+                        host = str(fmap.get("host") or "").strip()
+                        port = fmap.get("port") or 8080
+                        api_key = str(fmap.get("apiKey") or "").strip()
+                        if _is_masked_secret(api_key):
+                            api_key = fallback_key
+                        use_ssl = bool(fmap.get("useSsl"))
+                        url_base = str(fmap.get("urlBase") or "").strip().strip("/")
+                        if host and not _is_masked_secret(api_key):
+                            scheme = "https" if use_ssl else "http"
+                            suffix = f"/{url_base}" if url_base else ""
+                            _add_target(f"{scheme}://{host}:{port}{suffix}", api_key)
+                        elif host:
+                            masked_skipped = True
+            except Exception as exc:
+                print(f"[warn] Could not inspect Arr download clients for SABnzbd sweep: {exc}", file=sys.stderr)
+            if masked_skipped and not target_groups:
+                print(
+                    "[warn] Arr /api/v3/downloadclient returned a masked SABnzbd apiKey; "
+                    "set SABNZBD_URL/SABNZBD_API_KEY or ensure Arr SQLite DB / sabnzbd.ini is readable",
+                    file=sys.stderr,
+                )
+
+    removed = 0
+    for url_aliases, sab_key in target_groups:
+        for sab_base in url_aliases:
+            try:
+                q_url = f"{sab_base}/api?mode=queue&output=json&apikey={urllib.parse.quote(sab_key)}"
+                _, qbody = _http_json(q_url)
+                if not isinstance(qbody, dict):
+                    continue
+                if qbody.get("status") is False or qbody.get("error"):
+                    print(
+                        f"[warn] SABnzbd queue query against {sab_base} returned error: {qbody.get('error') or qbody}",
+                        file=sys.stderr,
+                    )
+                    break
+                for slot in (qbody.get("queue") or {}).get("slots") or []:
+                    fname = str(slot.get("filename") or "")
+                    nzo_id = str(slot.get("nzo_id") or "")
+                    if nzo_id and _sab_slot_matches(fname, title, media_type, year):
+                        del_url = (
+                            f"{sab_base}/api?mode=queue&name=delete&value={urllib.parse.quote(nzo_id)}"
+                            f"&del_files=1&output=json&apikey={urllib.parse.quote(sab_key)}"
+                        )
+                        _http_json(del_url)
+                        removed += 1
+                        print(f"Cancelled queued SABnzbd job {nzo_id} ({fname})")
+                break
+            except Exception:
+                continue
     return removed
 
 
@@ -943,7 +1071,7 @@ def cmd_delete(args) -> int:
                         queue_cancelled += 1
                 except Exception as exc:
                     print(f"[warn] Radarr queue cancel failed: {exc}", file=sys.stderr)
-            queue_cancelled += _sweep_sabnzbd_queue(rbase, rkey, title, "movie", year)
+            queue_cancelled += _sweep_sabnzbd_queue(rbase, rkey, title, "movie", year, args.radarr_config)
             if arr_id:
                 excl_qs = "&addImportExclusion=true" if blocklist_enabled else ""
                 try:
@@ -994,7 +1122,7 @@ def cmd_delete(args) -> int:
                         queue_cancelled += 1
                 except Exception as exc:
                     print(f"[warn] Sonarr queue cancel failed: {exc}", file=sys.stderr)
-            queue_cancelled += _sweep_sabnzbd_queue(sbase, skey, title, "tv", year)
+            queue_cancelled += _sweep_sabnzbd_queue(sbase, skey, title, "tv", year, args.sonarr_config)
             if arr_id:
                 excl_qs = "&addImportListExclusion=true" if blocklist_enabled else ""
                 try:
