@@ -8,6 +8,6 @@
   "tautulli_url": "http://127.0.0.1:8181",
   "radarr_url": "http://127.0.0.1:7878",
   "sonarr_url": "http://127.0.0.1:8989",
-  "days": 45,
+  "days": 120,
   "discord_webhook": ""
 }

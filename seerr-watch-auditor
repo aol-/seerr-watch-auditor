@@ -3,9 +3,9 @@
 Seerr Unwatched Requested Media Auditor (GPL-3.0-or-later)
 
 Logs every Seerr request, correlates it with Radarr/Sonarr disk usage and
-Tautulli watch history, sends optional Day-90 email warnings to requesters
-(giving 30 days' notice before Day-120 removal review), posts Day-120 Keep/Purge
-review cards to Discord (via seerr-discord-approver) without auto-deleting,
+Tautulli watch history, routes Day-90 warning digests and Day-120 interactive
+Keep/Purge review cards exclusively to Discord (via seerr-discord-approver or
+an explicit --discord-webhook) with zero outbound user emails and no auto-delete,
 and deletes only on explicit `delete <media_id> --confirm`.
 """
 
@@ -17,14 +17,12 @@ import json
 import os
 import re
 import signal
-import smtplib
 import sqlite3
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import closing
-from email.message import EmailMessage
 from pathlib import Path
 
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -464,7 +462,7 @@ def send_discord_webhook(webhook_url: str, title: str, description: str, color: 
     req = urllib.request.Request(
         webhook_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.2"},
+        headers={"Content-Type": "application/json", "User-Agent": "seerr-watch-auditor/1.4"},
         method="POST",
     )
     try:
@@ -475,69 +473,10 @@ def send_discord_webhook(webhook_url: str, title: str, description: str, color: 
         return False
 
 
-def resolve_discord_webhook(args, seerr_settings: dict) -> str:
+def resolve_discord_webhook(args) -> str:
     if args.discord_webhook:
         return args.discord_webhook
-    env_wh = os.environ.get("SEERR_AUDITOR_DISCORD_WEBHOOK", "")
-    if env_wh:
-        return env_wh
-    discord = seerr_settings.get("notifications", {}).get("agents", {}).get("discord", {})
-    if discord.get("enabled"):
-        return str(discord.get("options", {}).get("webhookUrl") or "")
-    return ""
-
-
-def resolve_smtp_config(args, seerr_settings: dict) -> dict | None:
-    host = (getattr(args, "smtp_host", "") or os.environ.get("SMTP_HOST", "")).strip()
-    if host:
-        return {
-            "host": host,
-            "port": int(getattr(args, "smtp_port", 0) or os.environ.get("SMTP_PORT", "587") or 587),
-            "tls": bool(getattr(args, "smtp_tls", False) or os.environ.get("SMTP_TLS", "").lower() in ("1", "true", "yes")),
-            "ssl": bool(getattr(args, "smtp_ssl", False) or os.environ.get("SMTP_SSL", "").lower() in ("1", "true", "yes")),
-            "user": (getattr(args, "smtp_user", "") or os.environ.get("SMTP_USER", "")).strip(),
-            "pass": (getattr(args, "smtp_pass", "") or os.environ.get("SMTP_PASS", "")).strip(),
-            "from": (getattr(args, "smtp_from", "") or os.environ.get("SMTP_FROM", "") or "plex@localhost").strip(),
-            "sender_name": os.environ.get("SMTP_SENDER_NAME", "Plex Media Server").strip(),
-        }
-
-    em = seerr_settings.get("notifications", {}).get("agents", {}).get("email", {})
-    opts = em.get("options", {}) if isinstance(em, dict) else {}
-    if em.get("enabled") and str(opts.get("smtpHost") or "").strip():
-        return {
-            "host": str(opts.get("smtpHost")).strip(),
-            "port": int(opts.get("smtpPort") or 587),
-            "tls": not bool(opts.get("secure")),
-            "ssl": bool(opts.get("secure")),
-            "user": str(opts.get("authUser") or "").strip(),
-            "pass": str(opts.get("authPass") or "").strip(),
-            "from": str(opts.get("emailFrom") or "plex@localhost").strip(),
-            "sender_name": str(opts.get("senderName") or "Seerr").strip(),
-        }
-    return None
-
-
-def send_smtp_email(smtp_cfg: dict, to_addr: str, subject: str, body: str) -> None:
-    em = EmailMessage()
-    em["Subject"] = subject
-    sender_name = smtp_cfg.get("sender_name") or ""
-    from_addr = smtp_cfg["from"]
-    em["From"] = f"{sender_name} <{from_addr}>" if sender_name and "<" not in from_addr else from_addr
-    em["To"] = to_addr
-    em.set_content(body)
-
-    if smtp_cfg.get("ssl"):
-        with smtplib.SMTP_SSL(smtp_cfg["host"], smtp_cfg["port"], timeout=15) as smtp:
-            if smtp_cfg.get("user") and smtp_cfg.get("pass"):
-                smtp.login(smtp_cfg["user"], smtp_cfg["pass"])
-            smtp.send_message(em)
-    else:
-        with smtplib.SMTP(smtp_cfg["host"], smtp_cfg["port"], timeout=15) as smtp:
-            if smtp_cfg.get("tls"):
-                smtp.starttls()
-            if smtp_cfg.get("user") and smtp_cfg.get("pass"):
-                smtp.login(smtp_cfg["user"], smtp_cfg["pass"])
-            smtp.send_message(em)
+    return os.environ.get("SEERR_AUDITOR_DISCORD_WEBHOOK", "").strip()
 
 
 def cmd_scan(args) -> int:
@@ -746,57 +685,68 @@ def cmd_scan(args) -> int:
     warn_list = sorted(warn_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
     stale_list = sorted(stale_by_media.values(), key=lambda x: (x["size_gb"], x["days_available"]), reverse=True)
 
-    if args.send_warn_emails and warn_list:
-        smtp_cfg = resolve_smtp_config(args, seerr_settings)
-        if not smtp_cfg:
-            print(f"[info] Day-{warn_days} email skipped (no SMTP configured; {len(warn_list)} items queued in warn_queue.json)")
+    bot_url = (args.bot_url or os.environ.get("SEERR_BOT_URL", "")).strip().rstrip("/")
+    bot_secret = (args.bot_secret or os.environ.get("WEBHOOK_SECRET", "")).strip()
+    if getattr(args, "send_warn_emails", False):
+        print("[info] Outbound emails are disabled; routing all alerts to Discord.")
+
+    if warn_list:
+        ts_now = now.strftime("%Y-%m-%d %H:%M:%S")
+        warn_posted = False
+        if bot_url:
+            hdrs = {"Authorization": f"Bearer {bot_secret}"} if bot_secret else {}
+            try:
+                st_code, _ = _http_json(
+                    f"{bot_url}/webhook/warn",
+                    hdrs,
+                    method="POST",
+                    body={
+                        "warn_days": warn_days,
+                        "purge_days": cutoff_days,
+                        "grace_days": grace_days,
+                        "items": warn_list,
+                    },
+                )
+                if 200 <= st_code < 300:
+                    warn_posted = True
+            except Exception as exc:
+                print(f"[warn] Failed posting Day-{warn_days} Discord warning digest: {exc}", file=sys.stderr)
         else:
-            by_email: dict[str, list[dict]] = {}
-            for item in warn_list:
-                em = str(item.get("requester_email") or "").strip()
-                if em:
-                    by_email.setdefault(em, []).append(item)
-            ts_now = now.strftime("%Y-%m-%d %H:%M:%S")
-            sent_emails = 0
-            for email_addr, items_for_user in by_email.items():
-                req_name = items_for_user[0]["requester"]
+            webhook = resolve_discord_webhook(args)
+            if webhook:
+                warn_gb = round(sum(x["size_gb"] for x in warn_list), 2)
                 lines = [
-                    f"Hi {req_name},",
-                    "",
-                    f"The following media you requested on Plex has not been watched by you in {warn_days}+ days:",
+                    f"**{len(warn_list)} requested item(s)** have been unwatched for **>= {warn_days} days** (**{warn_gb:.2f} GB** total).",
+                    f"Localized to Discord (no user emails sent). Interactive Keep/Purge review triggers in **{grace_days} days** (Day {cutoff_days}).",
                     "",
                 ]
-                for it in items_for_user:
+                for it in warn_list[:20]:
                     yr = f" ({it['year']})" if it.get("year") else ""
-                    lines.append(f"- {it['title']}{yr} [{it['size_gb']:.2f} GB, {it['days_available']:.0f} days available]")
-                lines.extend([
-                    "",
-                    f"It will be offered for removal in {grace_days} days (at {cutoff_days} days unwatched) if you are still not interested.",
-                    "If you still plan to watch it soon, just start watching it on Plex or let the server owner know!",
-                ])
-                try:
-                    send_smtp_email(
-                        smtp_cfg,
-                        email_addr,
-                        f"Plex Notice: Unwatched Request(s) Scheduled for Cleanup in {grace_days} Days",
-                        "\n".join(lines),
+                    lines.append(
+                        f"- `media:{it['media_id']}` **{it['title']}{yr}** ({it['media_type']}) — "
+                        f"`{it['size_gb']:.2f} GB`, req by `{it['requester']}`, {it['days_available']:.0f}d avail, "
+                        f"{it['requester_plays']}/{it['total_plays']} plays"
                     )
-                    sent_emails += 1
-                    for it in items_for_user:
-                        mid = int(it["media_id"])
-                        st_e = state.setdefault(str(mid), {})
-                        st_e["warned_at"] = ts_now
-                        for lr in ledger:
-                            if int(lr["media_id"]) == mid:
-                                lr["warned_at"] = ts_now
-                except Exception as exc:
-                    print(f"[warn] Day-{warn_days} email to {email_addr} failed: {exc}", file=sys.stderr)
-            warn_list = [
-                x for x in warn_list
-                if not state.get(str(x["media_id"]), {}).get("warned_at")
-                and not state.get(str(x["media_id"]), {}).get("warned_30d_at")
-            ]
-            print(f"Day-{warn_days} warning emails sent: {sent_emails}")
+                if len(warn_list) > 20:
+                    lines.append(f"...and {len(warn_list) - 20} more in `warn_queue.json`.")
+                warn_posted = send_discord_webhook(
+                    webhook,
+                    f"Plex {warn_days}-Day Unwatched Heads-Up ({len(warn_list)} items / {warn_gb:.1f} GB)",
+                    "\n".join(lines),
+                    color=0xF1C40F,
+                )
+
+        if warn_posted:
+            posted_items = len(warn_list)
+            for it in warn_list:
+                mid = int(it["media_id"])
+                st_e = state.setdefault(str(mid), {})
+                st_e["warned_at"] = ts_now
+                for lr in ledger:
+                    if int(lr["media_id"]) == mid:
+                        lr["warned_at"] = ts_now
+            warn_list = []
+            print(f"Day-{warn_days} Discord warning digest posted: {posted_items} item(s)")
 
     _save_json(warn_json, warn_list)
     _save_json(stale_json, stale_list)
@@ -806,7 +756,7 @@ def cmd_scan(args) -> int:
             "warn_days": warn_days,
             "purge_days": cutoff_days,
             "grace_days": grace_days,
-            "skip_email_users": sorted(skip_users),
+            "notifications": "discord-only",
             "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         },
     )
@@ -817,8 +767,6 @@ def cmd_scan(args) -> int:
         f"({total_stale_gb:.2f} GB reclaimable). Newly flagged: {len(newly_flagged)}. Day-{warn_days} queue: {len(warn_list)}."
     )
 
-    bot_url = (args.bot_url or os.environ.get("SEERR_BOT_URL", "")).strip().rstrip("/")
-    bot_secret = (args.bot_secret or os.environ.get("WEBHOOK_SECRET", "")).strip()
     if bot_url and stale_list and args.max_daily_cards > 0:
         to_post = [x for x in stale_list if not state.get(str(x["media_id"]), {}).get("day45_posted_at")][: args.max_daily_cards]
         posted_cnt = 0
@@ -841,7 +789,7 @@ def cmd_scan(args) -> int:
                 print(f"[warn] Failed posting Day-{cutoff_days} card for media:{item['media_id']}: {exc}", file=sys.stderr)
         print(f"Day-{cutoff_days} interactive Keep/Purge cards posted to Discord: {posted_cnt}")
     elif args.notify_owner and (newly_flagged or args.force_alert) and stale_list:
-        webhook = resolve_discord_webhook(args, seerr_settings)
+        webhook = resolve_discord_webhook(args)
         if webhook:
             lines = [
                 f"**{len(stale_list)} requested items** have had **0 plays in >= {cutoff_days} days** (**{total_stale_gb:.2f} GB** total).",
@@ -856,7 +804,7 @@ def cmd_scan(args) -> int:
             lines.extend([
                 "",
                 "Review: `seerr-watch-auditor list`",
-                "Notify user: `seerr-watch-auditor notify <media_id>`",
+                "Log Discord notice: `seerr-watch-auditor notify <media_id>`",
                 "Delete files: `seerr-watch-auditor delete <media_id> --confirm`",
             ])
             ok = send_discord_webhook(
@@ -961,32 +909,40 @@ def cmd_notify(args) -> int:
         _save_json(stale_path, srows)
 
     grace_days = max(1, args.days - args.warn_days)
-    msg_text = (
-        f"Hi {item['requester']}, your Plex request '{item['title']}' ({item['size_gb']:.2f} GB) "
-        f"has not been watched by you in {args.warn_days}+ days and will be offered for removal in {grace_days} days "
-        f"if you are still not interested. Let me know if you plan to watch it soon!"
-    )
+    bot_url = (getattr(args, "bot_url", "") or os.environ.get("SEERR_BOT_URL", "")).strip().rstrip("/")
+    bot_secret = (getattr(args, "bot_secret", "") or os.environ.get("WEBHOOK_SECRET", "")).strip()
+    if bot_url:
+        hdrs = {"Authorization": f"Bearer {bot_secret}"} if bot_secret else {}
+        try:
+            _http_json(
+                f"{bot_url}/webhook/warn",
+                hdrs,
+                method="POST",
+                body={
+                    "warn_days": args.warn_days,
+                    "purge_days": args.days,
+                    "grace_days": grace_days,
+                    "manual_notice": True,
+                    "items": [item],
+                },
+            )
+        except Exception as exc:
+            print(f"[warn] Failed posting Discord notice via bot: {exc}", file=sys.stderr)
+    else:
+        webhook = resolve_discord_webhook(args)
+        if webhook:
+            send_discord_webhook(
+                webhook,
+                f"Unwatched Notice Logged: {item['title']}",
+                f"**Requester:** `{item['requester']}`\n"
+                f"**Media ID:** `{args.media_id}` | **Size:** `{item['size_gb']:.2f} GB` | "
+                f"**Available:** `{item['days_available']:.0f}d` | **Plays:** `{item['requester_plays']}/{item['total_plays']}`\n\n"
+                f"Localized to Discord (no user email sent).\n"
+                f"When ready to delete: `seerr-watch-auditor delete {args.media_id} --confirm`",
+                color=0x3498DB,
+            )
 
-    seerr_settings = _load_json(Path(args.seerr_config), {})
-    webhook = resolve_discord_webhook(args, seerr_settings)
-    if webhook:
-        send_discord_webhook(
-            webhook,
-            f"Removal Notice Logged: {item['title']}",
-            f"**User:** `{item['requester']}` ({item['requester_email'] or 'no email'})\n"
-            f"**Media ID:** `{args.media_id}` | **Size:** `{item['size_gb']:.2f} GB`\n\n"
-            f"**Message to send:**\n> {msg_text}\n\n"
-            f"When ready to delete: `seerr-watch-auditor delete {args.media_id} --confirm`",
-            color=0x3498DB,
-        )
-
-    smtp_cfg = resolve_smtp_config(args, seerr_settings)
-    if smtp_cfg and item.get("requester_email"):
-        send_smtp_email(smtp_cfg, item["requester_email"], f"Plex Cleanup Notice: {item['title']}", msg_text)
-        print(f"Sent SMTP email to {item['requester_email']}")
-
-    print(f"Marked user_notified_at={ts_now} for media_id={args.media_id} ({item['requester']} / {item['requester_email']})")
-    print("Message:", msg_text)
+    print(f"Logged Discord notice (user_notified_at={ts_now}) for media_id={args.media_id} ({item['title']})")
     return 0
 
 
@@ -1086,13 +1042,17 @@ def cmd_delete(args) -> int:
                     existing = {int(x.get("tmdbId", -1)) for x in excl if isinstance(x, dict)} if isinstance(excl, list) else set()
                     if int(tmdb_id) not in existing:
                         yr_int = int(year) if str(year).isdigit() else 0
-                        _http_json(
-                            f"{rbase}/api/v3/exclusions",
-                            rhdr,
-                            method="POST",
-                            body={"tmdbId": int(tmdb_id), "movieTitle": title or f"TMDB {tmdb_id}", "movieYear": yr_int},
-                        )
-                        print(f"Added Radarr import exclusion for tmdb={tmdb_id} ({title})")
+                        try:
+                            _http_json(
+                                f"{rbase}/api/v3/exclusions",
+                                rhdr,
+                                method="POST",
+                                body={"tmdbId": int(tmdb_id), "movieTitle": title or f"TMDB {tmdb_id}", "movieYear": yr_int},
+                            )
+                            print(f"Added Radarr import exclusion for tmdb={tmdb_id} ({title})")
+                        except urllib.error.HTTPError as exc:
+                            if exc.code != 409:
+                                raise
                 except Exception as exc:
                     print(f"[warn] Radarr exclusion check failed: {exc}", file=sys.stderr)
     else:
@@ -1136,13 +1096,17 @@ def cmd_delete(args) -> int:
                     _, excl = _http_json(f"{sbase}/api/v3/importlistexclusion", shdr)
                     existing = {int(x.get("tvdbId", -1)) for x in excl if isinstance(x, dict)} if isinstance(excl, list) else set()
                     if int(tvdb_id) not in existing:
-                        _http_json(
-                            f"{sbase}/api/v3/importlistexclusion",
-                            shdr,
-                            method="POST",
-                            body={"tvdbId": int(tvdb_id), "title": title or f"TVDB {tvdb_id}"},
-                        )
-                        print(f"Added Sonarr import exclusion for tvdb={tvdb_id} ({title})")
+                        try:
+                            _http_json(
+                                f"{sbase}/api/v3/importlistexclusion",
+                                shdr,
+                                method="POST",
+                                body={"tvdbId": int(tvdb_id), "title": title or f"TVDB {tvdb_id}"},
+                            )
+                            print(f"Added Sonarr import exclusion for tvdb={tvdb_id} ({title})")
+                        except urllib.error.HTTPError as exc:
+                            if exc.code != 409:
+                                raise
                 except Exception as exc:
                     print(f"[warn] Sonarr exclusion check failed: {exc}", file=sys.stderr)
 
@@ -1255,16 +1219,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sonarr-url", default=os.environ.get("SONARR_URL", "http://127.0.0.1:8989"))
     p.add_argument("--data-dir", default=defs["data_dir"])
     p.add_argument("--days", type=int, default=120, help="Unwatched purge-review threshold in days (default: 120)")
-    p.add_argument("--warn-days", type=int, default=90, help="Unwatched email-warning threshold in days (default: 90)")
-    p.add_argument("--skip-email-users", default=os.environ.get("SKIP_EMAIL_USERS", ""), help="Comma-separated usernames/emails to skip from automated warning emails")
-    p.add_argument("--discord-webhook", default="", help="Override Discord webhook URL")
+    p.add_argument("--warn-days", type=int, default=90, help="Unwatched Discord warning-digest threshold in days (default: 90)")
+    p.add_argument("--skip-email-users", default=os.environ.get("SKIP_EMAIL_USERS", ""), help=argparse.SUPPRESS)
+    p.add_argument("--discord-webhook", default="", help="Optional dedicated Discord webhook URL (used when --bot-url is not set)")
 
     sub = p.add_subparsers(dest="command", required=True)
     sc = sub.add_parser("scan", help="Scan Seerr + Tautulli + Arr and update audit logs")
     sc.add_argument("--notify-owner", action="store_true", help="Send Discord summary if newly flagged items exist")
     sc.add_argument("--force-alert", action="store_true", help="Send Discord summary even if no new stale items")
-    sc.add_argument("--send-warn-emails", "--send-day30-emails", dest="send_warn_emails", action="store_true", help="Email requesters at warn-days with notice before purge review (requires SMTP)")
-    sc.add_argument("--warn-overdue", action="store_true", help="Also include >=purge-days legacy items in email warning queue")
+    sc.add_argument("--send-warn-emails", "--send-day30-emails", dest="send_warn_emails", action="store_true", help=argparse.SUPPRESS)
+    sc.add_argument("--warn-overdue", action="store_true", help="Also include >=purge-days legacy items in the warning digest queue")
     sc.add_argument("--bot-url", default="", help="seerr-discord-approver base URL (e.g. http://127.0.0.1:8088)")
     sc.add_argument("--bot-secret", default="", help="Bearer secret for seerr-discord-approver")
     sc.add_argument("--max-daily-cards", type=int, default=5, help="Max Keep/Purge cards to post per scan")
@@ -1275,15 +1239,17 @@ def build_parser() -> argparse.ArgumentParser:
     kp = sub.add_parser("keep", help="Mark a media_id as kept (exclude from future purge alerts)")
     kp.add_argument("media_id", type=int)
 
-    nf = sub.add_parser("notify", help="Log user notification (and optional SMTP email / Discord note) for a media_id")
+    nf = sub.add_parser("notify", help="Post an unwatched notice card to Discord and log user_notified_at for a media_id")
     nf.add_argument("media_id", type=int)
-    nf.add_argument("--smtp-host", default=os.environ.get("SMTP_HOST", ""))
-    nf.add_argument("--smtp-port", type=int, default=int(os.environ.get("SMTP_PORT", "587")))
-    nf.add_argument("--smtp-tls", action="store_true")
-    nf.add_argument("--smtp-ssl", action="store_true")
-    nf.add_argument("--smtp-from", default=os.environ.get("SMTP_FROM", ""))
-    nf.add_argument("--smtp-user", default=os.environ.get("SMTP_USER", ""))
-    nf.add_argument("--smtp-pass", default=os.environ.get("SMTP_PASS", ""))
+    nf.add_argument("--bot-url", default="", help="seerr-discord-approver base URL (e.g. http://127.0.0.1:8088)")
+    nf.add_argument("--bot-secret", default="", help="Bearer secret for seerr-discord-approver")
+    nf.add_argument("--smtp-host", default="", help=argparse.SUPPRESS)
+    nf.add_argument("--smtp-port", type=int, default=587, help=argparse.SUPPRESS)
+    nf.add_argument("--smtp-tls", action="store_true", help=argparse.SUPPRESS)
+    nf.add_argument("--smtp-ssl", action="store_true", help=argparse.SUPPRESS)
+    nf.add_argument("--smtp-from", default="", help=argparse.SUPPRESS)
+    nf.add_argument("--smtp-user", default="", help=argparse.SUPPRESS)
+    nf.add_argument("--smtp-pass", default="", help=argparse.SUPPRESS)
 
     dl = sub.add_parser("delete", help="Cancel queued downloads, delete files via Radarr/Sonarr with exclusion, and blocklist in Seerr (requires --confirm)")
     dl.add_argument("media_id", type=int)

@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Seerr 45-Day Unwatched Media Audit
+Description=Daily Seerr Unwatched Media Audit
 
 [Timer]
 OnCalendar=*-*-* 09:00:00
