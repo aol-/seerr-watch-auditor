@@ -9,5 +9,12 @@
   "radarr_url": "http://127.0.0.1:7878",
   "sonarr_url": "http://127.0.0.1:8989",
   "days": 120,
+  "warn_days": 90,
+  "exempt_tags": "keep-forever,exempt",
+  "grace_tags": "seasonal=60,holiday=120",
+  "grace_tag_extra_days": 90,
+  "http_timeout": 20,
+  "http_retries": 3,
+  "http_backoff": 0.5,
   "discord_webhook": ""
 }
